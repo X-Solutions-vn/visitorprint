@@ -1,0 +1,108 @@
+import { describe, test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { chromium } from 'playwright-core';
+import { createServer } from '../src/server.js';
+import { openStore } from '../src/store.js';
+
+const fx = n => fs.readFileSync(new URL('./fixtures/' + n, import.meta.url));
+const TLS = { key: fx('test-key.pem'), cert: fx('test-cert.pem') };
+const HUMAN = ['--disable-blink-features=AutomationControlled'];
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0';
+const API = 'e2e-key';
+
+// Real Microsoft Edge through playwright-core; the whole suite is skipped on machines without Edge.
+const browser = await chromium.launch({ channel: 'msedge', headless: true }).catch(() => null);
+let human, app, store, base;
+
+describe('browser end-to-end (Microsoft Edge, TLS)', { skip: !browser && 'Microsoft Edge not installed' }, () => {
+before(async () => {
+  store = openStore(':memory:');
+  app = createServer({ store, tokenSecret: 'e2e', apiKey: API, tls: TLS });
+  const { port } = await app.listen(0, '127.0.0.1');
+  base = 'https://localhost:' + port;
+  human = await chromium.launch({ channel: 'msedge', headless: true, args: HUMAN });
+});
+after(async () => { await browser?.close(); await human?.close(); await app?.close(); store?.close(); });
+
+async function visit(ctx) {
+  const p = await ctx.newPage();
+  await p.goto(base + '/');
+  await p.waitForFunction(() => window.__fp, null, { timeout: 30000 });
+  const r = await p.evaluate(() => window.__fp);
+  assert.ok(!r.error, 'agent error: ' + r.error);
+  const text = await p.textContent('#visitorId');
+  await p.close();
+  return { ...r, shown: text, ev: store.getEvent(r.requestId) };
+}
+
+test('same browser profile keeps its visitorId; event has real Edge JA4', async () => {
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  const a = await visit(ctx), b = await visit(ctx);
+  assert.match(a.visitorId, /^[0-9a-f]{20}$/);
+  assert.equal(a.shown, a.visitorId);
+  assert.equal(a.visitorFound, false);
+  assert.equal(b.visitorId, a.visitorId);
+  assert.equal(b.visitorFound, true);
+  assert.equal(b.ev.method, 'stored');
+  assert.match(a.ev.ja4, /^t13d\d{4}h2_[0-9a-f]{12}_[0-9a-f]{12}$/, 'real Edge ClientHello (first offered ALPN is h2)');
+  assert.deepEqual(a.ev.bot, { result: 'bad', kind: 'headless_chrome' });
+  assert.deepEqual(a.ev.tampering, { result: false, reasons: [] });
+  await ctx.close();
+});
+
+test('cookie cleared -> restored from localStorage; cookie + localStorage cleared -> restored from IndexedDB', async () => {
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  const a = await visit(ctx);
+  await ctx.clearCookies();
+  const b = await visit(ctx);
+  assert.equal(b.visitorId, a.visitorId);
+  assert.equal(b.ev.method, 'stored');
+  await ctx.clearCookies();
+  const p = await ctx.newPage();
+  await p.goto(base + '/agent.js');
+  await p.evaluate(() => localStorage.clear());
+  await p.close();
+  const c = await visit(ctx);
+  assert.equal(c.visitorId, a.visitorId);
+  assert.equal(c.ev.method, 'stored', 'only IndexedDB still held the token');
+  await ctx.close();
+});
+
+test('incognito-like fresh context (no storage) -> fuzzy match to the same visitor', async () => {
+  const c1 = await browser.newContext({ ignoreHTTPSErrors: true });
+  const a = await visit(c1); await c1.close();
+  const c2 = await browser.newContext({ ignoreHTTPSErrors: true });
+  const b = await visit(c2); await c2.close();
+  assert.equal(b.ev.method === 'fuzzy' || b.ev.method === 'stored', true, 'method ' + b.ev.method);
+  const c3 = await browser.newContext({ ignoreHTTPSErrors: true, timezoneId: 'Asia/Tokyo', locale: 'ja-JP', viewport: { width: 1000, height: 700 } });
+  const c = await visit(c3); await c3.close();
+  assert.equal(c.ev.method, 'fuzzy');
+  assert.ok(c.confidence.score >= 0.85 && c.confidence.score < 1, 'score ' + c.confidence.score);
+  assert.equal(c.visitorFound, true);
+  assert.ok([a.visitorId, b.visitorId].includes(c.visitorId));
+});
+
+test('different device (spoofed GPU/canvas/audio) -> new visitorId', async () => {
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  await ctx.addInitScript(() => {
+    const td = HTMLCanvasElement.prototype.toDataURL; HTMLCanvasElement.prototype.toDataURL = function (...a) { return td.apply(this, a) + 'AA'; };
+    for (const P of [WebGLRenderingContext.prototype, WebGL2RenderingContext.prototype]) { const gp = P.getParameter; P.getParameter = function (p) { return p === 37446 ? 'ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)' : gp.call(this, p); }; }
+    const gcd = AudioBuffer.prototype.getChannelData; AudioBuffer.prototype.getChannelData = function (...a) { const d = gcd.apply(this, a); for (let i = 0; i < d.length; i += 100) d[i] += 1e-4; return d; };
+    Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', { get: () => 4 });
+  });
+  const known = new Set(store.candidates({ ipPrefix: '127.0.0', ja4: null, since: 0 }).map(c => c.visitorId));
+  const r = await visit(ctx);
+  assert.equal(r.ev.method, 'new');
+  assert.equal(known.has(r.visitorId), false);
+  await ctx.close();
+});
+
+test('non-automated browser is not flagged as bot', async () => {
+  const ctx = await human.newContext({ ignoreHTTPSErrors: true, userAgent: UA });
+  const r = await visit(ctx);
+  assert.deepEqual(r.ev.bot, { result: 'notDetected', kind: null });
+  assert.equal(r.ev.userAgent, UA);
+  await ctx.close();
+});
+});
