@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { ja4Stable } from './ja4.js';
 
 export const WEIGHTS = {
   canvas: 10, webGlBasics: 10, webGlExtensions: 6, audio: 8, fonts: 8,
@@ -16,7 +17,7 @@ export function signalsFrom({ components, ja4, userAgent } = {}) {
       if (component !== null && typeof component === 'object' && Object.hasOwn(component, 'value') && component.value !== undefined) signals[name] = h12(JSON.stringify(component.value));
     }
   }
-  if (typeof ja4 === 'string' && ja4.length) signals.ja4 = h12(ja4);
+  if (typeof ja4 === 'string' && ja4.length) signals.ja4 = h12(ja4Stable(ja4));
   if (typeof userAgent === 'string' && userAgent.length) signals.uaFamily = h12(userAgent.replace(/\d+/g, '#'));
   return signals;
 }

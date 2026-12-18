@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { ja4Stable } from './ja4.js';
 
 export function openStore(file) {
   const db = new DatabaseSync(file);
@@ -17,7 +18,8 @@ export function openStore(file) {
 
   return {
     saveEvent(e) {
-      insert.run(e.requestId, e.visitorId, e.timestamp, e.ipPrefix ?? null, e.ja4 ?? null, JSON.stringify(e));
+      // ja4 column holds the resumption-stable form so candidate lookup survives session resumption.
+      insert.run(e.requestId, e.visitorId, e.timestamp, e.ipPrefix ?? null, ja4Stable(e.ja4 ?? null), JSON.stringify(e));
     },
     getEvent(requestId) {
       const row = byRequestId.get(requestId);
@@ -28,7 +30,7 @@ export function openStore(file) {
     },
     candidates({ ipPrefix, ja4, since, limit = 500 }) {
       if (ipPrefix == null && ja4 == null) return [];
-      return matchingCandidates.all(since, ipPrefix ?? null, ja4 ?? null, limit).map(row => ({
+      return matchingCandidates.all(since, ipPrefix ?? null, ja4Stable(ja4 ?? null), limit).map(row => ({
         visitorId: row.visitor_id,
         signals: JSON.parse(row.data).signals
       }));

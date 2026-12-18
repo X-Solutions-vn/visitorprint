@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { ja4, parseClientHello } from '../src/ja4.js';
+import { ja4, ja4Stable, parseClientHello } from '../src/ja4.js';
 
 const u16 = (n) => [n >> 8, n & 255];
 const ext = (type, data) => [...u16(type), ...u16(data.length), ...data];
@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto';
 function requireHash(s) { return createHash('sha256').update(s).digest('hex').slice(0, 12); }
 
 test('captured ClientHellos', () => {
-  assert.equal(ja4(fs.readFileSync(new URL('./fixtures/edge-hello.bin', import.meta.url))), 't13d1516h2_8daaf6152771_cca3cc876f32');
+  assert.equal(ja4(fs.readFileSync(new URL('./fixtures/edge-hello.bin', import.meta.url))), 't13d1516h2_8daaf6152771_806a8c22fdea');
   assert.equal(ja4(fs.readFileSync(new URL('./fixtures/node-hello.bin', import.meta.url))), 't13d521100_b262b3658495_8e6e362c5eac');
 });
 
@@ -51,4 +51,20 @@ test('supported versions and malformed inputs', () => {
   for (const value of [Buffer.from('GET / HTTP/1.1\r\n'), Buffer.alloc(0), null, undefined, Buffer.from([0x16, 3, 1, 0, 4, 2, 0, 0, 0])]) {
     assert.equal(ja4(value), null);
   }
+});
+
+test('GREASE in signature_algorithms is ignored (FoxIO upstream capture)', () => {
+  // pcap/sigalg-grease.pcapng from FoxIO-LLC/ja4, expected value from zeek/testing/Baseline/tests.ja4-tls-grease
+  const buf = fs.readFileSync(new URL('./fixtures/foxio-sigalg-grease.bin', import.meta.url));
+  assert.equal(parseClientHello(buf).sigAlgs[0], 0x0a0a);
+  assert.equal(ja4(buf), 't13d1517h2_8daaf6152771_cb7bf5808d99');
+  assert.equal(ja4(hello({ ciphers: [0x002f], extensions: [ext(0x0d, sigs(0x7a7a, 0x0401))] })), ja4(hello({ ciphers: [0x002f], extensions: [ext(0x0d, sigs(0x0401))] })));
+});
+
+test('ja4Stable drops extension count and hash, keeps everything else', () => {
+  assert.equal(ja4Stable('t13d1516h2_8daaf6152771_806a8c22fdea'), 't13d15h2_8daaf6152771');
+  assert.equal(ja4Stable('t13d1517h2_8daaf6152771_cb7bf5808d99'), 't13d15h2_8daaf6152771');
+  assert.equal(ja4Stable('t13d521100_b262b3658495_8e6e362c5eac'), 't13d5200_b262b3658495');
+  assert.notEqual(ja4Stable('t13d1516h2_8daaf6152771_806a8c22fdea'), ja4Stable('t13d1516h1_8daaf6152771_806a8c22fdea'));
+  for (const v of [null, undefined, '', 'jaA', 't13d1516h2_8daaf6152771', 42]) assert.equal(ja4Stable(v), v);
 });

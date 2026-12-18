@@ -105,10 +105,18 @@ export function ja4(buf) {
     const cipherList = ciphers.map(hex16).sort().join(',');
     const b = cipherList ? hash12(cipherList) : '000000000000';
     const extensionList = extensions.filter((value) => value !== 0x0000 && value !== 0x0010).map(hex16).sort().join(',');
-    const sigList = hello.sigAlgs.map(hex16).join(',');
+    const sigList = hello.sigAlgs.filter((value) => !isGrease(value)).map(hex16).join(',');
     const c = extensionList ? hash12(sigList ? extensionList + '_' + sigList : extensionList) : '000000000000';
     return a + '_' + b + '_' + c;
   } catch {
     return null;
   }
+}
+
+// The part of a JA4 one client keeps across its connections: protocol, version, SNI flag, cipher count, ALPN and
+// cipher hash. Extension count and hash are dropped: session resumption adds pre_shared_key / early_data.
+// Anything that is not a JA4 string is returned unchanged.
+export function ja4Stable(value) {
+  const m = typeof value === 'string' && /^([tqd][0-9a-z]{2}[di]\d{2})\d{2}([0-9a-zA-Z]{2})_([0-9a-f]{12})_[0-9a-f]{12}$/.exec(value);
+  return m ? m[1] + m[2] + '_' + m[3] : value;
 }
