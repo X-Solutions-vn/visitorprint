@@ -1,0 +1,36 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { signalsFrom, similarity, bestMatch } from '../src/match.js';
+const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/edge-identify-body.json', import.meta.url), 'utf8'));
+const ja4 = 't13d1516h2_8daaf6152771_02713d6af862';
+const userAgent = fixture.botd.userAgent.value;
+const base = signalsFrom({ components: fixture.components, ja4, userAgent });
+test('signalsFrom hashes components and ignores durations', () => {
+  assert.deepEqual(Object.keys(signalsFrom({ components: { a: null, b: 'str', c: { value: null }, d: { error: 'e' }, e: { value: 0 } } })), ['c', 'e']);
+  assert.deepEqual(signalsFrom({ components: null, ja4: null, userAgent: '' }), {});
+  assert.equal(Object.keys(base).length, 39);
+  assert.ok(Object.values(base).every(v => /^[0-9a-f]{12}$/.test(v)));
+  const changed = structuredClone(fixture.components);
+  for (const c of Object.values(changed)) if (c && typeof c === 'object') c.duration = 999;
+  assert.deepEqual(signalsFrom({ components: changed, ja4, userAgent }), base);
+});
+test('similarity weighted formula and fixture mutations', () => {
+  assert.equal(similarity({canvas:'x',timezone:'y'}, {canvas:'x',timezone:'z'}), 10/14);
+  assert.equal(similarity({foo:'1',canvas:'x'}, {foo:'2',canvas:'x'}), 10/11);
+  assert.equal(similarity({canvas:'x',fonts:'f'}, {canvas:'x'}), 1);
+  assert.equal(similarity({uaFamily:'a',canvas:'x'}, {uaFamily:'b',canvas:'x'}), 0);
+  assert.equal(similarity({uaFamily:'a',canvas:'x'}, {canvas:'x'}), 1);
+  const mutate = keys => { const c=structuredClone(fixture.components); for (const k of keys) c[k].value='changed'; return signalsFrom({components:c,ja4,userAgent}); };
+  const mild=similarity(base,mutate(['timezone','languages','screenResolution','dateTimeLocale']));
+  assert.ok(mild >= .85 && mild < 1);
+  assert.ok(similarity(base,mutate(['canvas','webGlBasics','webGlExtensions','audio','fonts','fontPreferences'])) < .85);
+  assert.ok(similarity(base,signalsFrom({components:fixture.components,ja4:ja4+'x',userAgent:userAgent.replace('159','160')})) >= .85);
+});
+test('bestMatch threshold and tie order', () => {
+  const s={canvas:'x'};
+  assert.deepEqual(bestMatch(s,[]),{visitorId:null,score:0});
+  assert.deepEqual(bestMatch(s,[{visitorId:'a',signals:s},{visitorId:'b',signals:s}]),{visitorId:'a',score:1});
+  assert.equal(bestMatch({canvas:'x',foo:'y',bar:'q'},[{visitorId:'e',signals:{canvas:'x',foo:'y',bar:'z'}}],11/12).visitorId,'e');
+  assert.deepEqual(bestMatch(s,[{visitorId:'z',signals:{canvas:'no'}}]),{visitorId:null,score:0});
+});

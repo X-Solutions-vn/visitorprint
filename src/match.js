@@ -1,0 +1,40 @@
+import { createHash } from 'node:crypto';
+
+export const WEIGHTS = {
+  canvas: 10, webGlBasics: 10, webGlExtensions: 6, audio: 8, fonts: 8,
+  fontPreferences: 6, math: 4, plugins: 3, screenResolution: 3, screenFrame: 1,
+  hardwareConcurrency: 3, deviceMemory: 2, timezone: 4, languages: 3,
+  dateTimeLocale: 2, platform: 3, userAgentData: 3, touchSupport: 2,
+  colorGamut: 2, ja4: 6, uaFamily: 4,
+};
+export const THRESHOLD = 0.85;
+function h12(s) { return createHash('sha256').update(s).digest('hex').slice(0, 12); }
+export function signalsFrom({ components, ja4, userAgent } = {}) {
+  const signals = {};
+  if (components && typeof components === 'object') {
+    for (const [name, component] of Object.entries(components)) {
+      if (component !== null && typeof component === 'object' && Object.hasOwn(component, 'value') && component.value !== undefined) signals[name] = h12(JSON.stringify(component.value));
+    }
+  }
+  if (typeof ja4 === 'string' && ja4.length) signals.ja4 = h12(ja4);
+  if (typeof userAgent === 'string' && userAgent.length) signals.uaFamily = h12(userAgent.replace(/\d+/g, '#'));
+  return signals;
+}
+export function similarity(a, b) {
+  if (a.uaFamily !== undefined && b.uaFamily !== undefined && a.uaFamily !== b.uaFamily) return 0;
+  let total = 0, equal = 0;
+  for (const key of Object.keys(a)) if (Object.hasOwn(b, key)) {
+    const weight = WEIGHTS[key] ?? 1;
+    total += weight;
+    if (a[key] === b[key]) equal += weight;
+  }
+  return total ? equal / total : 0;
+}
+export function bestMatch(signals, candidates, threshold = THRESHOLD) {
+  let visitorId = null, score = 0;
+  for (const candidate of candidates) {
+    const candidateScore = similarity(signals, candidate.signals);
+    if (visitorId === null || candidateScore > score) { score = candidateScore; visitorId = candidate.visitorId; }
+  }
+  return score >= threshold ? { visitorId, score } : { visitorId: null, score };
+}
