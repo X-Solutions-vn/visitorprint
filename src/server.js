@@ -11,12 +11,18 @@ import { openStore } from './store.js';
 import { identify } from './identify.js';
 import { ja4 as getJa4 } from './ja4.js';
 import { seal, signWebhook } from './seal.js';
+import { openGeo, openP0f } from './network.js';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const require = createRequire(import.meta.url);
 
-export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, cookieName = '_fpv' } = {}) {
+export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, geo = null, p0f = null, cookieName = '_fpv' } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
+  // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
+  // so the client is that many entries from the right); true trusts the whole header (left-most entry, spoofable).
+  const hops = trustProxy === true ? Infinity : Math.max(fingerproxy ? 1 : 0, Math.trunc(Number(trustProxy)) || 0);
+  // Only the header the edge itself sets can be trusted: fingerproxy overwrites X-JA4-Fingerprint but passes a client's x-ja4.
+  const ja4Header = fingerproxy ? 'x-ja4-fingerprint' : 'x-ja4';
   const rawSockets = new Set();
   const server = createHttpServer(async (req, res) => {
     const json = (status, value, headers = {}) => {
@@ -40,18 +46,27 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         let body;
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
         catch { json(400, { error: 'invalid_json' }); return; }
-        const forwarded = req.headers['x-forwarded-for'];
-        const ip = trustProxy && typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : (req.socket.fpRemoteAddress ?? req.socket.remoteAddress ?? null);
-        const ja4 = req.socket.ja4 ?? (trustProxy && typeof req.headers['x-ja4'] === 'string' ? req.headers['x-ja4'] : null);
+        const forwarded = hops && typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',').map(value => value.trim()).filter(Boolean) : [];
+        const ip = forwarded.length ? forwarded[Math.max(0, forwarded.length - hops)] : (req.socket.fpRemoteAddress ?? req.socket.remoteAddress ?? null);
+        const edgeJa4 = hops && !req.socket.ja4 && typeof req.headers[ja4Header] === 'string' ? req.headers[ja4Header] : null;
+        const ja4 = req.socket.ja4 ?? edgeJa4;
+        // fingerproxy sets X-HTTP2-Fingerprint only on HTTP/2 and passes a client's own copy through on HTTP/1.1, so it counts
+        // only when the client offered h2 first (fingerproxy then always speaks h2).
+        const http2 = fingerproxy && edgeJa4?.slice(8, 10) === 'h2' && typeof req.headers['x-http2-fingerprint'] === 'string' ? req.headers['x-http2-fingerprint'] : null;
+        // Header order as sent on our own socket; a proxy rewrites it (Go sorts headers), so none behind one.
+        const headerOrder = hops ? null : req.rawHeaders.filter((_, i) => i % 2 === 0).map(name => name.toLowerCase()).filter(name => name !== 'cookie').join(',');
         const cookie = req.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith(cookieName + '='));
         let cookieToken = null;
         if (cookie) { try { cookieToken = decodeURIComponent(cookie.slice(cookieName.length + 1)); } catch {} }
+        const tcp = p0f ? await p0f(ip) : null;
         let result;
-        try { result = identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, cookieToken, tokenSecret }); }
+        try { result = identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret }); }
         catch (error) { if (error instanceof TypeError) { json(400, { error: 'invalid_body' }); return; } throw error; }
         const response = { requestId: result.event.requestId, visitorId: result.event.visitorId, visitorFound: result.event.visitorFound, confidence: result.event.confidence, token: result.visitorToken };
         if (sealKey) response.sealedResult = seal(result.event, sealKey);
-        const headers = { 'set-cookie': cookieName + '=' + encodeURIComponent(result.visitorToken) + '; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax' + (tls ? '; Secure' : '') };
+        // fingerproxy only serves TLS (yet reports X-Forwarded-Proto: http for HTTP/1.1 clients); other proxies say so themselves.
+        const secure = tls || fingerproxy || (hops > 0 && /(^|,)\s*https\s*$/i.test(String(req.headers['x-forwarded-proto'] ?? '')));
+        const headers = { 'set-cookie': cookieName + '=' + encodeURIComponent(result.visitorToken) + '; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax' + (secure ? '; Secure' : '') };
         json(200, response, headers);
         if (webhook) {
           const b = JSON.stringify(result.event);
@@ -167,7 +182,9 @@ if (import.meta.main) {
     process.exit(1);
   }
   const store = openStore(process.env.DB_FILE ?? 'visitorprint.db');
-  const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: process.env.TRUST_PROXY === '1' });
+  const geo = process.env.GEO_DB ? openGeo(process.env.GEO_DB.split(',')) : null;
+  const p0f = process.env.P0F_SOCKET ? openP0f(process.env.P0F_SOCKET) : null;
+  const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', geo, p0f });
   const { url } = await app.listen(Number(process.env.PORT ?? (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');
   console.log('visitorprint listening on ' + url);
 }

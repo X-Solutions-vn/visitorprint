@@ -41,6 +41,24 @@ test('BotD detection and tampering', () => {
   assert.deepEqual(checkTampering({ components: { platform: { value: 'Win32' } }, botd: {}, userAgent: 'Android Linux', ja4: null, bot: notDetected }).reasons, []);
 });
 
+test('fuzzy match compares the last 3 visits of a candidate, not only the latest', () => {
+  const store = openStore(':memory:');
+  try {
+    const visit = (change, t) => {
+      const body = structuredClone(fixture);
+      change(body.components);
+      return identify({ store, body, ip: '203.0.113.7', userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now: now + t }).event;
+    };
+    const first = visit(() => {}, 0);
+    const travelled = visit(c => { c.timezone.value = 'Asia/Tokyo'; c.languages.value = [['ja-JP']]; c.dateTimeLocale.value = 'ja-JP'; }, 1);
+    assert.equal(travelled.visitorId, first.visitorId);
+    // Back home in a private window that hides fonts: 0.84 against the latest (Tokyo) visit, 0.92 against the first one.
+    const privateWindow = visit(c => { c.fonts.value = []; }, 2);
+    assert.equal(privateWindow.method, 'fuzzy');
+    assert.equal(privateWindow.visitorId, first.visitorId);
+  } finally { store.close(); }
+});
+
 test('identify stores, reuses, matches and validates visitors', () => {
   const store = openStore(':memory:');
   try {

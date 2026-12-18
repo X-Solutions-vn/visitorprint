@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { detect, detectors } from '@fingerprintjs/botd';
 import { signalsFrom, bestMatch, THRESHOLD } from './match.js';
+import { detectVpn, ipv6Groups } from './network.js';
 
 export const MIN_SIGNALS = 10;
 
@@ -8,17 +9,7 @@ export function ipPrefix(ip) {
   if (typeof ip !== 'string' || !ip) return null;
   const ipv4 = /^(?:::ffff:)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(ip);
   if (ipv4) return ipv4.slice(1).every(part => Number(part) <= 255) ? ipv4.slice(1, 4).join('.') : null;
-  if (!/^[0-9a-f:]+$/i.test(ip) || (ip.match(/::/g) ?? []).length > 1) return null;
-  const compressed = ip.includes('::');
-  const [head, tail = ''] = ip.split('::');
-  const left = head ? head.split(':') : [];
-  const right = tail ? tail.split(':') : [];
-  if ([...left, ...right].some(group => !/^[0-9a-f]{1,4}$/i.test(group))) return null;
-  const missing = 8 - left.length - right.length;
-  if ((compressed && missing < 1) || (!compressed && missing !== 0)) return null;
-  const groups = [...left, ...Array(compressed ? missing : 0).fill('0'), ...right];
-  if (groups.length !== 8) return null;
-  return groups.slice(0, 4).map(group => parseInt(group, 16).toString(16)).join(':');
+  return ipv6Groups(ip)?.slice(0, 4).map(group => parseInt(group, 16).toString(16)).join(':') ?? null;
 }
 
 export function signToken(visitorId, secret) {
@@ -50,19 +41,23 @@ export function detectBot(botd) {
 }
 
 export function checkTampering(input = {}) {
-  const { components, botd, userAgent, ja4, bot } = input ?? {};
+  const { components, botd, userAgent, ja4, http2, bot } = input ?? {};
   const reasons = [];
   if (bot?.result === 'unknown') reasons.push('botd_missing');
   if (typeof botd?.userAgent?.value === 'string' && botd.userAgent.value !== userAgent) reasons.push('ua_header_mismatch');
   if (typeof ja4 === 'string' && /Mozilla\/5\.0/.test(userAgent ?? '') && ja4.slice(8, 10) === '00') reasons.push('tls_ua_mismatch');
   const platform = components?.platform?.value;
   if (typeof platform === 'string' && ((userAgent?.includes('Windows') && !platform.startsWith('Win')) || (userAgent?.includes('Macintosh') && !platform.startsWith('Mac')) || (userAgent?.includes('Linux') && !userAgent.includes('Android') && !platform.startsWith('Linux')))) reasons.push('platform_mismatch');
+  // HTTP/2 pseudo-header order is fixed per network stack (measured on Edge 159 and Firefox 159 through fingerproxy).
+  const pseudoOrder = typeof http2 === 'string' ? http2.split('|')[3] : undefined;
+  const expectedOrder = /Firefox\//.test(userAgent ?? '') ? 'm,p,a,s' : /Chrome\//.test(userAgent ?? '') ? 'm,a,s,p' : null;
+  if (pseudoOrder && expectedOrder && pseudoOrder !== expectedOrder) reasons.push('http2_ua_mismatch');
   return { result: reasons.length > 0, reasons };
 }
 
-export function identify({ store, body, ip = null, userAgent = null, ja4 = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, candidateDays = 30 }) {
+export function identify({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, candidateDays = 30 }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
-  const signals = signalsFrom({ components: body.components, ja4, userAgent });
+  const signals = signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
   const prefix = ipPrefix(ip);
   const tokens = [cookieToken, ...(Array.isArray(body.stored) ? body.stored : [])].filter(token => typeof token === 'string').slice(0, 5);
   let visitorId = null, method, score;
@@ -77,7 +72,7 @@ export function identify({ store, body, ip = null, userAgent = null, ja4 = null,
   }
   let m = { visitorId: null, score: 0 };
   if (!visitorId) {
-    if (Object.keys(signals).length >= MIN_SIGNALS) m = bestMatch(signals, store.candidates({ ipPrefix: prefix, ja4, since: now - candidateDays * 86400000 }), threshold);
+    if (Object.keys(signals).length >= MIN_SIGNALS) m = bestMatch(signals, store.candidates({ ipPrefix: prefix, ja4, asn: ipInfo?.asn ?? null, since: now - candidateDays * 86400000, perVisitor: 3 }), threshold);
     if (m.visitorId) {
       visitorId = m.visitorId;
       method = 'fuzzy';
@@ -103,12 +98,18 @@ export function identify({ store, body, ip = null, userAgent = null, ja4 = null,
     ip: ip ?? null,
     ipPrefix: prefix,
     ja4: ja4 ?? null,
+    http2: http2 ?? null,
+    headerOrder: headerOrder ?? null,
+    ipInfo: ipInfo ?? null,
+    tcp: tcp ?? null,
+    vpn: detectVpn(ipInfo, body.components.timezone?.value, now, userAgent, tcp),
+    incognito: typeof body.incognito === 'boolean' ? body.incognito : null,
     userAgent: userAgent ?? null,
     url: typeof body.url === 'string' ? body.url.slice(0, 2048) : null,
     linkedId: typeof body.linkedId === 'string' ? body.linkedId.slice(0, 256) : null,
     tag,
     bot,
-    tampering: checkTampering({ components: body.components, botd: body.botd, userAgent, ja4, bot }),
+    tampering: checkTampering({ components: body.components, botd: body.botd, userAgent, ja4, http2, bot }),
     signals,
   };
   store.saveEvent(event);

@@ -19,8 +19,24 @@ function idb(mode, op) {
       };
     } catch { resolve(null); }
   });
-  // Some WebKit builds never settle indexedDB.open; do not let that hang identification.
-  return Promise.race([work, new Promise(resolve => setTimeout(resolve, 1000, null))]);
+  return settle(work);
+}
+
+// Some WebKit builds never settle indexedDB.open; do not let a storage call hang identification.
+function settle(promise) {
+  return Promise.race([promise, new Promise(resolve => setTimeout(resolve, 1000, null))]);
+}
+
+// Private windows refuse the origin-private file system: Firefox with SecurityError, Safari/WebKit with an "unknown transient"
+// UnknownError (measured on Firefox 159 and Playwright WebKit). Chromium (the only engine with userAgentData) allows it in
+// incognito too, so there it says nothing. null = cannot tell.
+async function incognito() {
+  try {
+    await navigator.storage.getDirectory();
+    return navigator.userAgentData ? null : false;
+  } catch (error) {
+    return error?.name === 'SecurityError' || (error?.name === 'UnknownError' && /transient/i.test(error.message)) ? true : null;
+  }
 }
 
 function lsGet() { try { return localStorage.getItem(KEY); } catch { return null; } }
@@ -31,12 +47,12 @@ export async function load({ endpoint = '' } = {}) {
   const [fp, botd] = await Promise.all([FP.load({ monitoring: false }), BotD.load({ monitoring: false })]);
   return {
     async get({ linkedId, tag } = {}) {
-      const [{ components }, idbToken] = await Promise.all([fp.get(), idb('readonly', s => s.get(KEY))]);
+      const [{ components }, idbToken, isIncognito] = await Promise.all([fp.get(), idb('readonly', s => s.get(KEY)), settle(incognito())]);
       const stored = [lsGet(), idbToken].filter(t => typeof t === 'string');
       const res = await fetch(endpoint + '/identify', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ components, botd: botd.getComponents() ?? null, stored, url: location.href, linkedId, tag }),
+        body: JSON.stringify({ components, botd: botd.getComponents() ?? null, stored, incognito: isIncognito, url: location.href, linkedId, tag }),
       });
       if (!res.ok) throw new Error('identify failed: HTTP ' + res.status);
       const { token, ...result } = await res.json();

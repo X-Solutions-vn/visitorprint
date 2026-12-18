@@ -6,11 +6,11 @@ export const WEIGHTS = {
   fontPreferences: 6, math: 4, plugins: 3, screenResolution: 3, screenFrame: 1,
   hardwareConcurrency: 3, deviceMemory: 2, timezone: 4, languages: 3,
   dateTimeLocale: 2, platform: 3, userAgentData: 3, touchSupport: 2,
-  colorGamut: 2, ja4: 6, uaFamily: 4,
+  colorGamut: 2, ja4: 6, uaFamily: 4, http2: 3, headerOrder: 2,
 };
 export const THRESHOLD = 0.85;
 function h12(s) { return createHash('sha256').update(s).digest('hex').slice(0, 12); }
-export function signalsFrom({ components, ja4, userAgent } = {}) {
+export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } = {}) {
   const signals = {};
   if (components && typeof components === 'object') {
     for (const [name, component] of Object.entries(components)) {
@@ -19,6 +19,9 @@ export function signalsFrom({ components, ja4, userAgent } = {}) {
   }
   if (typeof ja4 === 'string' && ja4.length) signals.ja4 = h12(ja4Stable(ja4));
   if (typeof userAgent === 'string' && userAgent.length) signals.uaFamily = h12(userAgent.replace(/\d+/g, '#'));
+  // Akamai format SETTINGS|WINDOW_UPDATE|PRIORITY|PSEUDO_HEADERS; PRIORITY grows with every stream on a connection, so drop it.
+  if (typeof http2 === 'string' && http2.length) signals.http2 = h12(http2.split('|').filter((_, i) => i !== 2).join('|'));
+  if (typeof headerOrder === 'string' && headerOrder.length) signals.headerOrder = h12(headerOrder);
   return signals;
 }
 export function similarity(a, b) {
