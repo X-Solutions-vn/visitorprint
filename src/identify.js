@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { detect, detectors } from '@fingerprintjs/botd';
-import { signalsFrom, bestMatch, THRESHOLD } from './match.js';
+import { signalsFrom, bestMatch, THRESHOLD, WIDE_THRESHOLD } from './match.js';
 import { detectVpn, ipv6Groups } from './network.js';
 
 export const MIN_SIGNALS = 10;
@@ -55,7 +55,7 @@ export function checkTampering(input = {}) {
   return { result: reasons.length > 0, reasons };
 }
 
-export function identify({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, candidateDays = 30 }) {
+export function identify({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30 }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
   const signals = signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
   const prefix = ipPrefix(ip);
@@ -72,7 +72,14 @@ export function identify({ store, body, ip = null, userAgent = null, ja4 = null,
   }
   let m = { visitorId: null, score: 0 };
   if (!visitorId) {
-    if (Object.keys(signals).length >= MIN_SIGNALS) m = bestMatch(signals, store.candidates({ ipPrefix: prefix, ja4, asn: ipInfo?.asn ?? null, since: now - candidateDays * 86400000, perVisitor: 3 }), threshold);
+    if (Object.keys(signals).length >= MIN_SIGNALS) {
+      // Visitors from the same /24 (/64) match at `threshold`. Visitors sharing only the ASN or the JA4 are far more
+      // numerous, so they must look almost identical (see bench/fpstalker.mjs). The best score that passes its bar wins.
+      const since = now - candidateDays * 86400000;
+      const near = bestMatch(signals, store.candidates({ ipPrefix: prefix, ja4: null, since, perVisitor: 3 }), threshold);
+      const wide = bestMatch(signals, store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3 }), Math.max(threshold, wideThreshold));
+      m = (wide.visitorId || !near.visitorId) && wide.score > near.score ? wide : near;
+    }
     if (m.visitorId) {
       visitorId = m.visitorId;
       method = 'fuzzy';

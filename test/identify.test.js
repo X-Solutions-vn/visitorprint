@@ -59,6 +59,25 @@ test('fuzzy match compares the last 3 visits of a candidate, not only the latest
   } finally { store.close(); }
 });
 
+test('a candidate from the same /24 needs 0.85, one sharing only the ASN or JA4 needs 0.95', () => {
+  const store = openStore(':memory:');
+  try {
+    const visit = (ip, change = () => {}) => {
+      const body = structuredClone(fixture);
+      change(body.components);
+      return identify({ store, body, ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now }).event;
+    };
+    const home = visit('203.0.113.7');
+    const away = visit('198.51.100.7', c => { c.fonts.value = []; }); // private window hiding fonts: about 0.93
+    assert.equal(away.method, 'new');
+    assert.notEqual(away.visitorId, home.visitorId);
+    const travelled = c => { c.timezone.value = 'Asia/Tokyo'; c.languages.value = [['ja-JP']]; c.dateTimeLocale.value = 'ja-JP'; }; // about 0.92
+    assert.equal(visit('203.0.113.8', travelled).visitorId, home.visitorId);
+    // The best score that passes its bar wins: an identical visitor sharing the JA4 beats the 0.93 one on this /24.
+    assert.equal(visit('198.51.100.8').visitorId, home.visitorId);
+  } finally { store.close(); }
+});
+
 test('identify stores, reuses, matches and validates visitors', () => {
   const store = openStore(':memory:');
   try {

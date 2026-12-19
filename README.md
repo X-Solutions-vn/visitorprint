@@ -2,8 +2,8 @@
 
 Self-hosted visitor identification in the style of Fingerprint Pro, built from open-source parts:
 FingerprintJS v5 and BotD (both MIT) in the browser, a JA4 TLS fingerprint taken from the raw ClientHello on the server
-(or HTTP/2 + JA4 from [fingerproxy](https://github.com/wi1dcard/fingerproxy)), ASN / VPN data from MaxMind databases, the
-TCP-stack OS from a [p0f](https://lcamtuf.coredump.cx/p0f3/) daemon,
+(or HTTP/2 + JA4 from [fingerproxy](https://github.com/wi1dcard/fingerproxy)), ASN data from MaxMind-format databases, VPN / Tor /
+hosting / iCloud Private Relay ranges from free IP lists, the TCP-stack OS from a [p0f](https://lcamtuf.coredump.cx/p0f3/) daemon,
 a persistent signed visitor ID, and fuzzy matching on the backend. Node 26 standard library (`node:sqlite`, `node:tls`) plus
 three MIT packages: the two FingerprintJS libraries and `mmdb-lib`. Tested on Node 26 with Microsoft Edge 159, Firefox 159 and
 Playwright WebKit, and by hand on Safari 26.6.2 (macOS) and iOS 26.5 Safari (Simulator).
@@ -27,6 +27,7 @@ node src/server.js            # https://0.0.0.0:8443, demo page at /
 | `TRUST_PROXY=n` | `n` reverse proxies sit in front: the client IP is the `n`-th `X-Forwarded-For` entry from the right, JA4 comes from `x-ja4` |
 | `FINGERPROXY=1` | behind fingerproxy: JA4 from `X-JA4-Fingerprint`, HTTP/2 fingerprint from `X-HTTP2-Fingerprint` (implies one proxy) |
 | `GEO_DB` | comma-separated MaxMind-format `.mmdb` files: GeoLite2-ASN + GeoLite2-Country or -City, or the free [DB-IP Lite](https://db-ip.com/db/lite.php) ASN + Country (CC-BY-4.0, credit DB-IP); optionally GeoIP2-Anonymous-IP |
+| `IP_LISTS` | comma-separated `flag=file` pairs of free IP lists (one address or CIDR per line; see Network signals): `tor_exit_node`, `anonymous_vpn`, `hosting_provider`, `public_proxy`, `residential_proxy` join `ipInfo.anonymous`; `relay` sets `ipInfo.relay` |
 | `P0F_SOCKET` | API socket of a p0f 3 daemon on this host (`p0f -i <iface> -s /run/p0f.sock`, as root, Linux only) |
 | `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db`, 8443/8080, `0.0.0.0` |
 
@@ -52,7 +53,7 @@ curl -H "Auth-API-Key: $API_KEY" "https://your-site.example/visitors/<visitorId>
 ```
 
 The event holds `visitorId`, `method` (`stored` | `fuzzy` | `new`), `confidence.score`, `ip`, `ja4`, `http2`, `headerOrder`,
-`ipInfo` (ASN, country, anonymous-IP flags), `tcp` (p0f's OS guess), `vpn`, `incognito`, `userAgent`, `bot` (BotD verdict recomputed on the server),
+`ipInfo` (ASN, country, anonymous-IP flags, `relay`), `tcp` (p0f's OS guess), `vpn`, `incognito`, `userAgent`, `bot` (BotD verdict recomputed on the server),
 `tampering` (BotD missing, UA header differs from the browser, a browser UA over a TLS client that offers no ALPN, platform
 mismatch, HTTP/2 stack of another browser than the UA claims), `linkedId`, `tag` and the hashed signals. Decrypt a sealed result with `unseal()` from
 `src/seal.js` (accepts several keys for rotation) and check webhooks with `verifyWebhook()`.
@@ -61,10 +62,46 @@ mismatch, HTTP/2 stack of another browser than the UA claims), `linkedId`, `tag`
 
 1. **Stored ID.** The signed token lives in an httpOnly cookie, `localStorage` and IndexedDB. Any valid copy wins (`method: stored`).
 2. **Fuzzy match.** With no token: candidates are visitors seen in the last 30 days from the same IPv4 /24 (IPv6 /64), the same
-   ASN or the same stable JA4 (closest network first). Each signal is hashed; similarity is the weighted share of equal signals
-   (canvas, WebGL, audio and fonts weigh most; timezone, language and screen weigh little). The best of each candidate's last 3 matching visits counts. A different browser family never matches.
-   Score ≥ 0.85 reuses the old ID.
+   ASN or the same stable JA4. Each signal is hashed; similarity is the weighted share of equal signals (canvas, WebGL, audio
+   and fonts weigh most; timezone, language and screen weigh little). The best of each candidate's last 3 matching visits
+   counts. Another browser family, or a phone of another screen width, never matches. A candidate from the same /24 needs a
+   score ≥ 0.85; one that shares only the ASN or the JA4 needs ≥ 0.95, because thousands of browsers share those (see
+   Accuracy). The best score that passes its bar reuses the old ID.
 3. **New ID** otherwise, confidence = 1 − best score.
+
+Phones held upright also send `phoneScreen`: viewport width in CSS px times zoom, and the pixel ratio. FingerprintJS leaves the
+screen size out on Safari 17+, and iOS Private tabs report a fake screen (an iPhone 17 Pro as 414×896) but keep the real
+viewport, so this is what tells iPhone models apart. In the iOS 26.5 Simulator an iPhone 17 Pro Max, 17 Pro and 17e got three
+visitor IDs, and each kept its ID between a Private and a normal tab. Landscape phones and tablets send nothing.
+
+## Accuracy
+
+`bench/fpstalker.mjs` replays the [FP-Stalker](https://github.com/Spirals-Team/FPStalker) dataset: 14,998 real fingerprints of
+1,819 browsers from the AmIUnique extension (2015-10 to 2017), each tagged with its browser. Each fingerprint visits every 3 days
+of its lifetime (24,940 visits) with the cookie and storage wiped first, so only the fuzzy match can recognise the browser, as
+in an incognito window or after clearing site data. Shares of the 22,667 visits by a browser seen in the previous 30 days:
+
+| Candidates and bars | Same visitorId | Another browser's | New visitorId | First visits merged | visitorIds per browser |
+| --- | --- | --- | --- | --- | --- |
+| Same /24 only (no JA4), 0.85 | 71.3% | 1.5% | 27.2% | 2.5% | 4.65 |
+| Same /24, ASN or JA4, all at 0.85 | 78.0% | 8.1% | 13.9% | 11.4% | 3.01 |
+| **Same /24 at 0.85, ASN or JA4 only at 0.95 (default)** | **79.8%** | **1.7%** | 18.5% | 3.3% | 3.57 |
+| Same /24 at 0.85, ASN or JA4 only at 0.90 | 80.8% | 4.1% | 15.1% | 5.9% | 3.15 |
+| Same /24 at 0.80, ASN or JA4 only at 0.95 | 81.0% | 1.7% | 17.2% | 3.4% | 3.41 |
+
+"First visits merged" is the share of 2,273 first visits (or returns after 30+ days) given an existing browser's ID. For
+comparison, a hash of all signals (the visitorId of open-source FingerprintJS) stays the same for 51.8% of returning visits and
+merges 2.2% of first visits. A proxy, not production accuracy: 2016 signals (Flash fonts, no audio; 75% of rows lack WebGL),
+the timezone as a UTC offset, IPs hashed one per address, so a /24 holds only the browsers behind one address (behind a
+carrier-grade NAT it holds far more, which is why the same-network bar stays 0.85 although 0.80 did a little better here), no
+ASN, and the browser family in place of the JA4 (every user of a browser is a candidate). A browser that keeps its storage
+keeps its ID; the table is the worst case.
+
+The 0.95 bar costs returning visitors on a new network: on the Edge test fixture a trip abroad (timezone, language and locale
+changed) scores 0.92 and a private window hiding fonts 0.93, so on another network without the stored ID they get a new
+visitorId; on the same /24 they still match. Live browsers (end-to-end tests, one PC): Edge, Firefox and WebKit each
+re-identified themselves after a timezone/locale/window change (0.88-0.93) and in private windows, and were never merged with
+each other. To measure live traffic, send the signed-in account as `linkedId` and compare it with `visitorId` in the events.
 
 ## Network signals
 
@@ -76,8 +113,17 @@ mismatch, HTTP/2 stack of another browser than the UA claims), `linkedId`, `tag`
 - **HTTP/2** (fingerproxy, Akamai format): SETTINGS, WINDOW_UPDATE and pseudo-header order are a signal; PRIORITY is dropped
   because it grows with every stream. Pseudo-header order differs per engine (Edge `m,a,s,p`, Firefox `m,p,a,s`, WebKit `m,s,a,p`).
 - **Header order** is recorded only without a proxy (a Go proxy rewrites it).
-- **ASN / VPN**: `vpn.methods.timezoneMismatch` is set when the browser clock fits no timezone of the IP's country;
-  `publicVPN` comes from the Anonymous-IP database (a paid MaxMind product; the free GeoLite2 has no VPN data).
+- **ASN / VPN**: `vpn.methods.timezoneMismatch` is set when the browser clock fits no timezone of the IP's country.
+  `publicVPN` comes from the paid GeoIP2 Anonymous-IP database or, free, from `IP_LISTS`:
+  [Tor bulk exit list](https://check.torproject.org/torbulkexitlist) (`tor_exit_node`),
+  [X4BNet lists_vpn](https://github.com/X4BNet/lists_vpn) `output/vpn/ipv4.txt` (`anonymous_vpn`) and
+  `output/datacenter/ipv4.txt` (`hosting_provider`), and Apple's
+  [Private Relay egress ranges](https://mask-api.icloud.com/egress-ip-ranges.csv) (`relay`). X4BNet's repository has no
+  license file: ask its authors before commercial use. Its VPN list also holds every Private Relay range, so a relay address is
+  reported as `vpn.methods.relay`, not `publicVPN` (Private Relay hides the IP but keeps the region). Measured 2026-12-19:
+  the four lists (344k entries) load in 0.65 s and take 163 MB; a lookup takes microseconds; they flag 6,761 of NordVPN's 6,824
+  server IPs (99.1%, from NordVPN's public server API) and all 576 Mullvad servers, and none of the VNPT and Viettel
+  addresses tried. Refresh the files daily (Tor exits change within hours) and restart the server.
 - **TCP / p0f**: p0f (LGPL-2.1, a separate process) watches the interface where clients connect, so it runs on the edge host
   next to the server; behind a proxy it is asked about the forwarded client address. `vpn.methods.osMismatch` is true when the
   OS family of the TCP stack differs from the User-Agent's (a Windows UA over a Linux stack: a proxy, VPN server or spoofed UA;
@@ -95,8 +141,11 @@ mismatch, HTTP/2 stack of another browser than the UA claims), `linkedId`, `tag`
   With `frame` set, the agent asks that frame (Chromium only, not Brave, which blocks them by default): no access = `true`;
   no answer within a second of `get()` = `null`.
   A user who blocks third-party cookies in a normal window also gets `true`. Without `frame`, Chromium browsers get `null`.
-  Measured on Edge 159 InPrivate (end-to-end test) and Chromium 147 incognito. Firefox private windows still grant the frame
-  access and WebKit never does, so neither is asked.
+  Measured on Edge 159 InPrivate (end-to-end test) and Chromium 147 incognito, and over the Internet: the server behind one
+  Cloudflare quick tunnel (`*.trycloudflare.com`) with `frame.html` from a second one, Edge normal `false`, InPrivate `true`,
+  same visitor ID. `frame.html` is a static file, so any free static host on another registrable domain works for it (a
+  name under a [Public Suffix List](https://publicsuffix.org/) entry such as `github.io` or `pages.dev` counts as its own
+  site). Firefox private windows still grant the frame access and WebKit never does, so neither is asked.
 
 ## Tests
 
@@ -106,24 +155,31 @@ With `GEO_DB=asn.mmdb,country.mmdb` it also checks real databases (passes with D
 `test/e2e.test.js` drives real Microsoft Edge through `playwright-core` over HTTPS: same profile, cookie cleared (restored from
 localStorage), cookie and localStorage cleared (restored from IndexedDB), fresh context with a different timezone, locale and
 window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new visitor), an InPrivate window (incognito with a
-frame on 127.0.0.1, same visitor) and a non-automated browser (not flagged as a bot). It is skipped when Edge is not installed. `test/proxy.e2e.test.js` puts the real fingerproxy binary in front
+frame on 127.0.0.1, same visitor), a non-automated browser (not flagged as a bot) and phones (mobile emulation) that differ
+only in screen width (two models, two visitor IDs). It is skipped when Edge is not installed. `test/proxy.e2e.test.js` puts the real fingerproxy binary in front
 (`FINGERPROXY_BIN=/path/to/fingerproxy`) and checks JA4, HTTP/2 and incognito with Edge, Firefox (normal and private) and WebKit
 (on-disk profile and private session), that each private window keeps its browser's visitor ID and that engines are never
-merged; browsers that are not installed are skipped. `test/p0f.e2e.test.js` asks a real p0f (`P0F_SOCKET`, Linux).
+merged; browsers that are not installed are skipped. `test/p0f.e2e.test.js` asks a real p0f (`P0F_SOCKET`, Linux; passes in
+WSL with p0f 3.09b started as root with `p0f -i any -s /run/p0f.sock`, run by a Linux build of Node).
+`test/bench.test.js` checks the benchmark's dump parser and replay on made-up rows. The benchmark itself needs the data:
+download `extension1.txt.tar.gz` and `extension2.txt.tar.gz` from the FP-Stalker repository (AGPL-3.0; the data is not copied
+here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.85] [--wide 0.95]`
+(about 2.5 minutes).
 
 ## Not covered (compared with Fingerprint Pro)
 
-- No machine-learned matching; weights and the 0.85 threshold are hand-set and only tested on the cases above.
-  Real-world accuracy is not measured. On one PC, Edge, Firefox and WebKit each re-identified themselves in fresh contexts,
-  after a timezone/locale/window change (scores 0.88-0.93) and in private windows (Firefox 0.91-0.93), and were never merged
-  with each other. A visitor whose signals differ by more than 15% from each of their last 3 visits gets a new ID.
-  Identical devices (same iPhone model and iOS) look alike; Safari, Firefox and Brave
-  randomise or reduce several signals. FingerprintJS skips canvas and audio on Safari 17+, so Safari visitors are told apart
-  by fewer signals (a Safari Private window had every signal equal to the normal window). In the iOS Simulator, which runs on
-  the Mac's hardware, an iPhone 17 Pro and an iPhone 17e had all 37 signals equal and got one visitor ID; FingerprintJS also
-  leaves out screen size on Safari 17+. Expect iPhones of one model on one network to merge when they have no stored ID.
-  A physical iPhone was not tried. Incognito on Chromium needs a second domain and cannot be told apart from blocked
-  third-party cookies. The VPN-range check needs the paid GeoIP2 Anonymous-IP database; only its test file was tried.
+- No machine-learned matching: weights and thresholds are hand-set, checked on the tests and the offline replay above.
+  Accuracy on live traffic is not measured.
+- Devices of one model look alike: phones of the same screen width (an iPhone 16 Pro and an iPhone 17 Pro are both 402 px
+  wide) and iOS version on one network merge when they have no stored ID. Safari, Firefox and Brave randomise or reduce
+  several signals; FingerprintJS skips canvas and audio on Safari 17+, so Safari visitors are told apart by fewer signals (a
+  Safari Private window had every signal equal to the normal window).
+- iOS was tried in the Simulator, which runs on the Mac's hardware, and Android only as Edge's mobile emulation; no physical
+  phone was tried.
+- Incognito on Chromium needs `frame.html` on a second registrable domain and cannot be told apart from blocked third-party
+  cookies.
+- The free VPN lists catch commercial VPN servers, hosting ranges and Tor exits, not residential proxies or a VPN on a home
+  line. The paid GeoIP2 Anonymous-IP database was tried only with MaxMind's test file.
 - Single-node SQLite store (the source design suggests Postgres; the queries are plain SQL with window functions), no rate
   limiting, no data-retention job.
 

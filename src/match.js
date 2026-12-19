@@ -11,6 +11,8 @@ export const WEIGHTS = {
 // Hard gates: another browser family, or a phone with another screen width, is another device whatever else matches.
 const GATES = ['uaFamily', 'phoneScreen'];
 export const THRESHOLD = 0.85;
+// For candidates from another network that share only the ASN or the JA4 with the visitor (thousands of browsers do).
+export const WIDE_THRESHOLD = 0.95;
 function h12(s) { return createHash('sha256').update(s).digest('hex').slice(0, 12); }
 export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } = {}) {
   const signals = {};
