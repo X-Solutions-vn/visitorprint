@@ -232,7 +232,9 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   Simulators (iOS 26.5 Safari, one Mac) sent the same 37 signals (score 1); visiting from two /24s of one ASN they got two
   visitorIds. The Redmi stood in for a second unit of itself (over USB, the server playing two /24s of one ASN): an
   Incognito tab on the other /24 sent the same 40 signals (score 1) and got a new visitorId, where the ASN candidates alone
-  would have merged it; back on the first /24 it got the first visitorId by fuzzy match. The end-to-end test does the same
+  would have merged it; back on the first /24 it got the first visitorId by fuzzy match. The iPhone did the same through two
+  quick tunnels: on the other /24, with no stored ID there, it sent the same 37 signals (score 1) and got a new visitorId,
+  and its signals scored 0 against the Redmi's on one /24. The end-to-end test does the same
   with two emulated phones in Edge.
 - Incognito on Chromium needs `frame.html` on a second registrable domain and cannot be told apart from blocked third-party
   cookies.
