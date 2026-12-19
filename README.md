@@ -234,6 +234,8 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   cookies.
 - The free VPN lists catch commercial VPN servers, hosting ranges and Tor exits, not residential proxies or a VPN on a home
   line. The paid GeoIP2 Anonymous-IP database was tried only with MaxMind's test file.
+- Fewer signals than the 100+ Fingerprint Pro states: on Edge 159 the agent sends 42 FingerprintJS components, 23 BotD
+  checks and the phone screen; the server adds JA4, HTTP/2, header order, IP, ASN, country, IP lists and p0f.
 - Browsers only: no Android or iOS SDK, so none of the app identifiers Fingerprint Pro's SDKs add (Android ID, MediaDrm ID,
   identifierForVendor).
 - The Server API reads events and visit histories only: it cannot update an event, search events or delete a visitor. The
