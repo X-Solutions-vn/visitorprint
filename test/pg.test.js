@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import pg from 'pg';
 import { openStore, openPgStore } from '../src/store.js';
 import { createServer } from '../src/server.js';
+import { identify } from '../src/identify.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/edge-identify-body.json', import.meta.url), 'utf8'));
@@ -59,6 +60,21 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
       assert.equal(await store.getEvent('missing'), null);
       assert.equal((await store.visits('V1')).length, 9);
     } finally { lite.close(); }
+  });
+
+  await t.test('simultaneous first visits handled by two server processes get one visitorId', async () => {
+    // A second instance of identify.js has a per-prefix queue of its own, as another process would; only the database lock
+    // keeps the two from both looking up before either saves.
+    const { identify: other } = await import('../src/identify.js?other-process');
+    const [a, b] = [await open(), await open()];
+    const visit = (run, store, ip, body = structuredClone(fixture)) => run({ store, body, ip, userAgent: fixture.botd.userAgent.value, tokenSecret: 's' });
+    for (let i = 0; i < 10; i++) {
+      const [x, y] = await Promise.all([visit(identify, a, `10.0.${i}.1`), visit(other, b, `10.0.${i}.2`)]);
+      assert.equal(x.event.visitorId, y.event.visitorId);
+      assert.deepEqual([x.event.method, y.event.method].sort(), ['fuzzy', 'new']);
+    }
+    await assert.rejects(visit(other, b, '10.0.0.3', null), TypeError);
+    assert.equal((await visit(identify, a, '10.0.0.4')).event.method, 'fuzzy', 'a failed call releases its lock');
   });
 
   await t.test('two servers on one database identify the same browser', async () => {

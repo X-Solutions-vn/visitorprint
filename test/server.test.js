@@ -105,3 +105,16 @@ test('TLS captures ClientHello JA4 and rejects junk without affecting later requ
   assert.equal(event.ip, '127.0.0.1');
   assert.match(response.headers['set-cookie'][0], /; Secure/);
 });
+
+test('JA4 from the header the edge sets (Cloudflare cf-ja4), not from one the client sends', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: 1, ja4Header: 'CF-JA4' });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  const ja4s = [];
+  for (const headers of [{ 'cf-ja4': 't13d1516h2_8daaf6152771_cca3cc876f32' }, { 'x-ja4': 't13d1516h2_8daaf6152771_cca3cc876f32' }]) {
+    const res = await call(url + '/identify', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.23', ...headers }, data: JSON.stringify(fixture) });
+    ja4s.push(store.getEvent(JSON.parse(res.body).requestId).ja4);
+  }
+  assert.deepEqual(ja4s, ['t13d1516h2_8daaf6152771_cca3cc876f32', null]);
+});

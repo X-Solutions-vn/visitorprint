@@ -16,13 +16,14 @@ import { openGeo, openP0f } from './network.js';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const require = createRequire(import.meta.url);
 
-export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, geo = null, p0f = null, cookieName = '_fpv' } = {}) {
+// Only the JA4 header the edge itself sets can be trusted: fingerproxy overwrites X-JA4-Fingerprint but passes a client's
+// x-ja4; Cloudflare's "Add bot protection headers" sends cf-ja4.
+export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : 'x-ja4', geo = null, p0f = null, cookieName = '_fpv' } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
   // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
   // so the client is that many entries from the right); true trusts the whole header (left-most entry, spoofable).
   const hops = trustProxy === true ? Infinity : Math.max(fingerproxy ? 1 : 0, Math.trunc(Number(trustProxy)) || 0);
-  // Only the header the edge itself sets can be trusted: fingerproxy overwrites X-JA4-Fingerprint but passes a client's x-ja4.
-  const ja4Header = fingerproxy ? 'x-ja4-fingerprint' : 'x-ja4';
+  ja4Header = ja4Header.toLowerCase();
   const rawSockets = new Set();
   const server = createHttpServer(async (req, res) => {
     const json = (status, value, headers = {}) => {
@@ -186,7 +187,7 @@ if (import.meta.main) {
   const lists = Object.fromEntries((process.env.IP_LISTS ?? '').split(',').filter(Boolean).map(pair => pair.split(/=(.*)/s, 2)));
   const geo = process.env.GEO_DB || process.env.IP_LISTS ? openGeo(process.env.GEO_DB?.split(',') ?? [], lists) : null;
   const p0f = process.env.P0F_SOCKET ? openP0f(process.env.P0F_SOCKET) : null;
-  const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', geo, p0f });
+  const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', ja4Header: process.env.JA4_HEADER || undefined, geo, p0f });
   const { url } = await app.listen(Number(process.env.PORT ?? (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');
   console.log('visitorprint listening on ' + url);
 }

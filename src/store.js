@@ -57,16 +57,45 @@ export async function openPgStore(url) {
   // An idle connection dropped by the server (restart, failover) is replaced on the next query; unhandled, its error
   // would crash the process.
   pool.on('error', error => console.error('postgres: ' + error.message));
-  const q = async (sql, values) => (await pool.query(sql, values)).rows;
+  const on = db => {
+    const q = async (sql, values) => (await db.query(sql, values)).rows;
+    return {
+      async saveEvent(e) { await q(SQL.insert, eventRow(e)); },
+      async getEvent(requestId) { return toEvent(await q(SQL.event, [requestId])); },
+      async visitorExists(visitorId) { return (await q(SQL.visitor, [visitorId])).length > 0; },
+      async candidates(o) { const args = candidateArgs(o); return args ? toCandidates(await q(SQL.candidates, args)) : []; },
+      async visits(visitorId, { limit = 50 } = {}) { return toEvents(await q(SQL.visits, [visitorId, limit])); },
+    };
+  };
   // Processes starting together would race to create the table. The lock is held until this multi-statement query, one
   // implicit transaction, ends.
-  await q('SELECT pg_advisory_xact_lock(4206950124);' + schema('BIGSERIAL PRIMARY KEY'));
+  await pool.query('SELECT pg_advisory_xact_lock(4206950124);' + schema('BIGSERIAL PRIMARY KEY'));
   return {
-    async saveEvent(e) { await q(SQL.insert, eventRow(e)); },
-    async getEvent(requestId) { return toEvent(await q(SQL.event, [requestId])); },
-    async visitorExists(visitorId) { return (await q(SQL.visitor, [visitorId])).length > 0; },
-    async candidates(o) { const args = candidateArgs(o); return args ? toCandidates(await q(SQL.candidates, args)) : []; },
-    async visits(visitorId, { limit = 50 } = {}) { return toEvents(await q(SQL.visits, [visitorId, limit])); },
+    ...on(pool),
+    // Runs fn with the store on one connection holding a lock for key until fn ends, so identify() calls for one IP prefix
+    // run one at a time across server processes. Their own queries use that connection: waiting for a second one from
+    // the pool could deadlock once every connection holds a lock. Released at COMMIT, after the saved event is visible.
+    async locked(key, fn) {
+      const client = await pool.connect();
+      let broken;
+      // A checked-out connection's errors are ours to handle (unhandled they crash the process); a broken one is discarded.
+      const onError = error => { broken = error; };
+      client.on('error', onError);
+      try {
+        // Read committed: each query sees what the lock's previous holder committed, whatever the database's default level.
+        await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+        await client.query('SELECT pg_advisory_xact_lock(4206950, hashtext($1))', [String(key)]);
+        const result = await fn(on(client));
+        await client.query('COMMIT');
+        return result;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(e => { broken = e; });
+        throw error;
+      } finally {
+        client.removeListener('error', onError);
+        client.release(broken);
+      }
+    },
     close: () => pool.end(),
   };
 }

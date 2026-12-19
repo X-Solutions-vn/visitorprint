@@ -1,6 +1,7 @@
 // Real fingerproxy (wi1dcard/fingerproxy, Apache-2.0) in front of the server, driven by real browsers over HTTP/2.
 // Needs FINGERPROXY_BIN (path to the binary). Firefox/WebKit come from Playwright's own builds (install with
-// `npx playwright install firefox webkit`); a browser that is not installed is skipped.
+// `npx playwright install firefox webkit`); Brave from BRAVE_BIN (its brave.exe or brave); a browser that is not installed is
+// skipped.
 import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -44,10 +45,15 @@ describe('behind real fingerproxy (HTTP/2)', { skip: !bin && 'FINGERPROXY_BIN no
     ['Firefox private', firefox, { firefoxUserPrefs: { 'browser.privatebrowsing.autostart': true } }, false, 'm,p,a,s', true, 'Firefox'],
     ['WebKit on-disk profile', webkit, {}, true, 'm,s,a,p', false, null],
     ['WebKit ephemeral (private) session', webkit, {}, false, 'm,s,a,p', true, 'WebKit on-disk profile'],
+    // Brave randomises canvas, audio and more per profile; Chromium engine, so incognito is unknown without a frame.
+    ['Brave', chromium, { executablePath: process.env.BRAVE_BIN }, true, 'm,a,s,p', null, null],
+    ['Brave, another profile', chromium, { executablePath: process.env.BRAVE_BIN }, true, 'm,a,s,p', null, 'Brave'],
+    ['Brave private window', chromium, { executablePath: process.env.BRAVE_BIN, args: ['--incognito'] }, true, 'm,a,s,p', null, 'Brave'],
   ];
   for (const [name, type, options, persistent, order, incognito, sameAs] of cases) {
     test(name, async t => {
       const dir = persistent ? mkdtempSync(join(tmpdir(), 'visitorprint-profile-')) : null;
+      if (name.startsWith('Brave') && !process.env.BRAVE_BIN) return t.skip('BRAVE_BIN not set');
       const browser = await (persistent ? type.launchPersistentContext(dir, { headless: true, ignoreHTTPSErrors: true, ...options }) : type.launch({ headless: true, ...options })).catch(() => null);
       if (!browser) return t.skip(name + ' not installed');
       try {

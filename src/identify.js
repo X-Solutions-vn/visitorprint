@@ -56,14 +56,14 @@ export function checkTampering(input = {}) {
 }
 
 // Calls for one IP prefix run one after another: two first visits of a browser arriving together (two tabs, a page calling
-// get() twice) must not both look up before either saves, which an awaited store (Postgres) would allow. With SQLite calls
-// never overlap anyway.
-// ponytail: per process; with several server processes on one database, such visits landing on different processes can
-// still get two visitorIds (the next visit matches one). Hold a Postgres advisory lock per prefix if that matters.
+// get() twice) must not both look up before either saves, which awaiting the store would otherwise allow. The queue covers
+// one process; a store with locked() (Postgres) extends it across processes, and the queue keeps waiting calls from each
+// holding a pooled connection.
 const queues = new Map();
 export function identify(options) {
   const key = ipPrefix(options.ip);
-  const run = (queues.get(key) ?? Promise.resolve()).then(() => identifyNow(options));
+  const { store } = options;
+  const run = (queues.get(key) ?? Promise.resolve()).then(() => store.locked ? store.locked(key, s => identifyNow({ ...options, store: s })) : identifyNow(options));
   const tail = run.catch(() => {});
   queues.set(key, tail);
   tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });

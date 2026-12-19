@@ -36,3 +36,17 @@ test('bestMatch threshold and tie order', () => {
   assert.equal(bestMatch({canvas:'x',foo:'y',bar:'q'},[{visitorId:'e',signals:{canvas:'x',foo:'y',bar:'z'}}],11/12).visitorId,'e');
   assert.deepEqual(bestMatch(s,[{visitorId:'z',signals:{canvas:'no'}}]),{visitorId:null,score:0});
 });
+test('Brave: the signals it randomises per session are left out, and it is told apart from Chrome', () => {
+  const brave = (seed, brands = ['Brave']) => {
+    const c = structuredClone(fixture.components);
+    c.userAgentData.value.brands = brands;
+    // What Brave 1.101 changed between two profiles: canvas, audio, plugins, CPU count, memory.
+    Object.assign(c, { canvas: { value: 'c' + seed }, audio: { value: seed }, plugins: { value: ['p' + seed] }, hardwareConcurrency: { value: 4 + seed }, deviceMemory: { value: seed } });
+    return signalsFrom({ components: c, ja4, userAgent });
+  };
+  const [a, b] = [brave(1), brave(2)];
+  for (const name of ['canvas', 'audio', 'plugins', 'hardwareConcurrency', 'deviceMemory']) assert.equal(name in a, false, name);
+  assert.equal(similarity(a, b), 1);
+  assert.equal(similarity(a, brave(1, ['Google Chrome'])), 0, 'Chrome with the same User-Agent is another browser');
+  assert.ok(similarity(brave(1, ['Google Chrome']), brave(2, ['Google Chrome'])) < 0.85, 'other browsers keep every signal');
+});
