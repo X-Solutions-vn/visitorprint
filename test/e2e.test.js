@@ -100,6 +100,20 @@ test('different device (spoofed GPU/canvas/audio) -> new visitorId', async () =>
   await ctx.close();
 });
 
+test('phones alike in every signal but screen width get different visitorIds', async () => {
+  const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1';
+  const phone = async width => {
+    const ctx = await browser.newContext({ ignoreHTTPSErrors: true, isMobile: true, hasTouch: true, deviceScaleFactor: 3, viewport: { width, height: 874 }, userAgent: IPHONE });
+    const r = await visit(ctx); await ctx.close(); return r;
+  };
+  const pro = await phone(402), e = await phone(390), proAgain = await phone(402);
+  assert.equal(pro.ev.signals.phoneScreen.length, 12);
+  assert.equal(e.ev.method, 'new', 'iPhone 17e (390 px) is not merged into the 17 Pro (402 px)');
+  assert.notEqual(e.visitorId, pro.visitorId);
+  assert.equal(proAgain.ev.method, 'fuzzy');
+  assert.equal(proAgain.visitorId, pro.visitorId, 'fresh storage, same phone: score ' + proAgain.confidence.score);
+});
+
 test('InPrivate window is reported as incognito when a frame from another site is configured', async () => {
   const path = '/?frame=' + encodeURIComponent(base.replace('localhost', '127.0.0.1') + '/frame.html'); // 127.0.0.1 is another site
   const normal = await browser.newContext({ ignoreHTTPSErrors: true });

@@ -21,6 +21,8 @@ test('similarity weighted formula and fixture mutations', () => {
   assert.equal(similarity({canvas:'x',fonts:'f'}, {canvas:'x'}), 1);
   assert.equal(similarity({uaFamily:'a',canvas:'x'}, {uaFamily:'b',canvas:'x'}), 0);
   assert.equal(similarity({uaFamily:'a',canvas:'x'}, {canvas:'x'}), 1);
+  assert.equal(similarity({phoneScreen:'402',canvas:'x'}, {phoneScreen:'390',canvas:'x'}), 0, 'another iPhone model');
+  assert.equal(similarity({phoneScreen:'402',canvas:'x'}, {canvas:'x'}), 1, 'landscape visit sends no phoneScreen');
   const mutate = keys => { const c=structuredClone(fixture.components); for (const k of keys) c[k].value='changed'; return signalsFrom({components:c,ja4,userAgent}); };
   const mild=similarity(base,mutate(['timezone','languages','screenResolution','dateTimeLocale']));
   assert.ok(mild >= .85 && mild < 1);

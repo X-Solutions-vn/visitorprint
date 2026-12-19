@@ -55,6 +55,16 @@ async function incognito(frame) {
   return typeof access === 'boolean' ? !access : null;
 }
 
+// Phones in portrait: screen width in CSS px and pixel ratio tell iPhone models apart (FingerprintJS skips the screen on
+// Safari 17+). iOS Private tabs fake the screen size (an iPhone 17 Pro reports 414×896, measured in the iOS 26.5 Simulator)
+// but not the viewport; width × zoom is the same with or without a viewport meta tag and at any pinch zoom.
+// ponytail: landscape and tablets (Split View resizes the window) send nothing, so they cannot separate models.
+function phoneScreen() {
+  const vv = globalThis.visualViewport;
+  if (!vv || !matchMedia('(pointer: coarse) and (orientation: portrait)').matches || Math.min(screen.width, screen.height) >= 600) return undefined;
+  return [Math.round(vv.width * vv.scale), devicePixelRatio];
+}
+
 function lsGet() { try { return localStorage.getItem(KEY); } catch { return null; } }
 function lsSet(value) { try { localStorage.setItem(KEY, value); } catch {} }
 
@@ -66,6 +76,8 @@ export async function load({ endpoint = '', frame = null } = {}) {
   return {
     async get({ linkedId, tag } = {}) {
       const [{ components }, idbToken, isIncognito] = await Promise.all([fp.get(), idb('readonly', s => s.get(KEY)), settle(privacy)]);
+      const phone = phoneScreen();
+      if (phone) components.phoneScreen = { value: phone };
       const stored = [lsGet(), idbToken].filter(t => typeof t === 'string');
       const res = await fetch(endpoint + '/identify', {
         method: 'POST',

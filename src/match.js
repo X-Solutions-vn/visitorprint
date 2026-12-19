@@ -6,8 +6,10 @@ export const WEIGHTS = {
   fontPreferences: 6, math: 4, plugins: 3, screenResolution: 3, screenFrame: 1,
   hardwareConcurrency: 3, deviceMemory: 2, timezone: 4, languages: 3,
   dateTimeLocale: 2, platform: 3, userAgentData: 3, touchSupport: 2,
-  colorGamut: 2, ja4: 6, uaFamily: 4, http2: 3, headerOrder: 2,
+  colorGamut: 2, ja4: 6, uaFamily: 4, http2: 3, headerOrder: 2, phoneScreen: 3,
 };
+// Hard gates: another browser family, or a phone with another screen width, is another device whatever else matches.
+const GATES = ['uaFamily', 'phoneScreen'];
 export const THRESHOLD = 0.85;
 function h12(s) { return createHash('sha256').update(s).digest('hex').slice(0, 12); }
 export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } = {}) {
@@ -25,7 +27,7 @@ export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } =
   return signals;
 }
 export function similarity(a, b) {
-  if (a.uaFamily !== undefined && b.uaFamily !== undefined && a.uaFamily !== b.uaFamily) return 0;
+  if (GATES.some(key => a[key] !== undefined && b[key] !== undefined && a[key] !== b[key])) return 0;
   let total = 0, equal = 0;
   for (const key of Object.keys(a)) if (Object.hasOwn(b, key)) {
     const weight = WEIGHTS[key] ?? 1;
