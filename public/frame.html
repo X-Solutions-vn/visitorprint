@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>visitorprint frame</title>
+<!-- Loaded by agent.js in a hidden frame from another site (the `frame` option). Chromium blocks third-party cookies in
+     incognito/InPrivate windows and then grants this frame no storage access. -->
+<script>
+document.hasStorageAccess().then(access => parent.postMessage({ visitorprintStorageAccess: access }, '*'));
+</script>

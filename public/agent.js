@@ -29,25 +29,43 @@ function settle(promise) {
 
 // Private windows refuse the origin-private file system: Firefox with SecurityError, Safari/WebKit with an "unknown transient"
 // UnknownError (measured on Firefox 159 and Playwright WebKit). Chromium (the only engine with userAgentData) allows it in
-// incognito too, so there it says nothing. null = cannot tell.
-async function incognito() {
+// incognito too. There a frame from another site (`frame`) gets no storage access, because incognito blocks third-party
+// cookies (measured on Edge 159 InPrivate and Chromium 147 incognito); a user who blocks them everywhere looks the same.
+// Brave blocks them by default, so it is not asked. null = cannot tell.
+async function incognito(frame) {
   try {
     await navigator.storage.getDirectory();
-    return navigator.userAgentData ? null : false;
   } catch (error) {
     return error?.name === 'SecurityError' || (error?.name === 'UnknownError' && /transient/i.test(error.message)) ? true : null;
   }
+  if (!navigator.userAgentData) return false;
+  // https only: a javascript: URL would run in this page's origin (the frame is allow-same-origin).
+  if (!/^https:\/\//i.test(frame) || 'brave' in navigator) return null;
+  const access = await new Promise(resolve => {
+    const iframe = document.createElement('iframe');
+    const done = value => { removeEventListener('message', onMessage); iframe.remove(); resolve(value); };
+    const onMessage = event => { if (event.source === iframe.contentWindow) done(event.data?.visitorprintStorageAccess); };
+    addEventListener('message', onMessage);
+    setTimeout(done, 5000, null);
+    iframe.hidden = true;
+    iframe.sandbox = 'allow-scripts allow-same-origin'; // no navigation or popups; the answer is the same (measured)
+    iframe.src = frame;
+    document.documentElement.append(iframe);
+  });
+  return typeof access === 'boolean' ? !access : null;
 }
 
 function lsGet() { try { return localStorage.getItem(KEY); } catch { return null; } }
 function lsSet(value) { try { localStorage.setItem(KEY, value); } catch {} }
 
-export async function load({ endpoint = '' } = {}) {
+// frame: URL of public/frame.html on another site (another registrable domain, HTTPS) to detect Chromium incognito.
+export async function load({ endpoint = '', frame = null } = {}) {
+  const privacy = incognito(frame).catch(() => null); // started first: the frame needs a round trip to the other site
   const [FP, BotD] = await Promise.all([import(endpoint + '/fp.esm.js'), import(endpoint + '/botd.esm.js')]);
   const [fp, botd] = await Promise.all([FP.load({ monitoring: false }), BotD.load({ monitoring: false })]);
   return {
     async get({ linkedId, tag } = {}) {
-      const [{ components }, idbToken, isIncognito] = await Promise.all([fp.get(), idb('readonly', s => s.get(KEY)), settle(incognito())]);
+      const [{ components }, idbToken, isIncognito] = await Promise.all([fp.get(), idb('readonly', s => s.get(KEY)), settle(privacy)]);
       const stored = [lsGet(), idbToken].filter(t => typeof t === 'string');
       const res = await fetch(endpoint + '/identify', {
         method: 'POST',

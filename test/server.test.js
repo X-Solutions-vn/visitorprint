@@ -78,6 +78,10 @@ test('HTTP identify, cookie, API, validation, static files and proxy headers', a
     assert.equal(response.status, 200);
     assert.match(response.headers['content-type'], /^text\/javascript/);
   }
+  const frame = await call(url + '/frame.html');
+  assert.equal(frame.status, 200);
+  assert.match(frame.headers['content-type'], /^text\/html/);
+  assert.match(frame.body, /hasStorageAccess\(\)[\s\S]*visitorprintStorageAccess/);
 });
 
 test('TLS captures ClientHello JA4 and rejects junk without affecting later requests', async t => {

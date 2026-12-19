@@ -6,7 +6,7 @@ FingerprintJS v5 and BotD (both MIT) in the browser, a JA4 TLS fingerprint taken
 TCP-stack OS from a [p0f](https://lcamtuf.coredump.cx/p0f3/) daemon,
 a persistent signed visitor ID, and fuzzy matching on the backend. Node 26 standard library (`node:sqlite`, `node:tls`) plus
 three MIT packages: the two FingerprintJS libraries and `mmdb-lib`. Tested on Node 26 with Microsoft Edge 159, Firefox 159 and
-Playwright WebKit.
+Playwright WebKit, and by hand on Safari 26.6.2 (macOS).
 
 ## Run
 
@@ -26,7 +26,7 @@ node src/server.js            # https://0.0.0.0:8443, demo page at /
 | `WEBHOOK_URL`, `WEBHOOK_SECRET` | POST every event, signed `fpjs-event-signature: v1=<hmac-sha256>` |
 | `TRUST_PROXY=n` | `n` reverse proxies sit in front: the client IP is the `n`-th `X-Forwarded-For` entry from the right, JA4 comes from `x-ja4` |
 | `FINGERPROXY=1` | behind fingerproxy: JA4 from `X-JA4-Fingerprint`, HTTP/2 fingerprint from `X-HTTP2-Fingerprint` (implies one proxy) |
-| `GEO_DB` | comma-separated MaxMind `.mmdb` files (GeoLite2-ASN, GeoLite2-Country or -City, optionally GeoIP2-Anonymous-IP) |
+| `GEO_DB` | comma-separated MaxMind-format `.mmdb` files: GeoLite2-ASN + GeoLite2-Country or -City, or the free [DB-IP Lite](https://db-ip.com/db/lite.php) ASN + Country (CC-BY-4.0, credit DB-IP); optionally GeoIP2-Anonymous-IP |
 | `P0F_SOCKET` | API socket of a p0f 3 daemon on this host (`p0f -i <iface> -s /run/p0f.sock`, as root, Linux only) |
 | `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db`, 8443/8080, `0.0.0.0` |
 
@@ -40,6 +40,9 @@ import { load } from '/agent.js';                 // behind a proxy: import from
 const agent = await load();                       // behind a proxy: load({ endpoint: '/fp' })
 const { requestId, visitorId, visitorFound, confidence, sealedResult } = await agent.get({ linkedId: 'order-42' });
 ```
+
+Optional `load({ frame: 'https://<another domain>/frame.html' })` turns on incognito detection for Chromium browsers:
+`public/frame.html` served from another site (a different registrable domain, e.g. this server under a second domain; see Incognito below).
 
 Send only `requestId` (or `sealedResult`) to your backend and look the result up there. Never trust a `visitorId` sent by the browser.
 
@@ -84,17 +87,24 @@ mismatch, HTTP/2 stack of another browser than the UA claims), `linkedId`, `tag`
   change. p0f also flagged a single Linux client as changed (reason `tstamp port`), so expect some `null`. Its API socket
   does not work on Windows.
 - **Incognito**: the agent reports `true` when the browser refuses the origin-private file system, as Firefox private windows
-  and WebKit private sessions do (verified). Chromium/Edge incognito and InPrivate behave like a normal window (no difference in
-  storage quota or OPFS on Edge 159), so there the agent reports `null`.
+  and WebKit private sessions do (verified on Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 in a macOS 26.7 VM:
+  normal window `false`, Private window `true` with the same visitor ID). Chromium incognito and Edge InPrivate allow it and show no difference in storage
+  quota either; what differs is that they block third-party cookies, so a frame from another site gets no storage access.
+  With `frame` set, the agent asks that frame (Chromium only, not Brave, which blocks them by default): no access = `true`;
+  no answer within a second of `get()` = `null`.
+  A user who blocks third-party cookies in a normal window also gets `true`. Without `frame`, Chromium browsers get `null`.
+  Measured on Edge 159 InPrivate (end-to-end test) and Chromium 147 incognito. Firefox private windows still grant the frame
+  access and WebKit never does, so neither is asked.
 
 ## Tests
 
 `npm test` runs unit and server tests (the network tests use the test databases published in
 [maxmind/MaxMind-DB](https://github.com/maxmind/MaxMind-DB), Apache-2.0 or MIT, copied to `test/fixtures`, and a fake p0f).
+With `GEO_DB=asn.mmdb,country.mmdb` it also checks real databases (passes with DB-IP Lite 2026-12).
 `test/e2e.test.js` drives real Microsoft Edge through `playwright-core` over HTTPS: same profile, cookie cleared (restored from
 localStorage), cookie and localStorage cleared (restored from IndexedDB), fresh context with a different timezone, locale and
-window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new visitor), and a non-automated browser (not flagged
-as a bot). It is skipped when Edge is not installed. `test/proxy.e2e.test.js` puts the real fingerproxy binary in front
+window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new visitor), an InPrivate window (incognito with a
+frame on 127.0.0.1, same visitor) and a non-automated browser (not flagged as a bot). It is skipped when Edge is not installed. `test/proxy.e2e.test.js` puts the real fingerproxy binary in front
 (`FINGERPROXY_BIN=/path/to/fingerproxy`) and checks JA4, HTTP/2 and incognito with Edge, Firefox (normal and private) and WebKit
 (on-disk profile and private session), that each private window keeps its browser's visitor ID and that engines are never
 merged; browsers that are not installed are skipped. `test/p0f.e2e.test.js` asks a real p0f (`P0F_SOCKET`, Linux).
@@ -106,8 +116,9 @@ merged; browsers that are not installed are skipped. `test/p0f.e2e.test.js` asks
   after a timezone/locale/window change (scores 0.88-0.93) and in private windows (Firefox 0.91-0.93), and were never merged
   with each other. A visitor whose signals differ by more than 15% from each of their last 3 visits gets a new ID.
   Identical devices (same iPhone model and iOS) look alike; Safari, Firefox and Brave
-  randomise or reduce several signals. No incognito detection on Chromium browsers. VPN detection needs your own MaxMind
-  databases (only test databases are bundled).
+  randomise or reduce several signals. FingerprintJS skips canvas and audio on Safari 17+, so Safari visitors are told apart
+  by fewer signals (a Safari Private window had every signal equal to the normal window). Safari on iPhone was not tried. Incognito on Chromium needs a second domain and cannot be told apart from blocked
+  third-party cookies. The VPN-range check needs the paid GeoIP2 Anonymous-IP database; only its test file was tried.
 - Single-node SQLite store (the source design suggests Postgres; the queries are plain SQL with window functions), no rate
   limiting, no data-retention job.
 

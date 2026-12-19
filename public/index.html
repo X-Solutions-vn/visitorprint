@@ -20,7 +20,9 @@ never trust a visitorId sent by the browser.</p>
 import { load } from '/agent.js';
 const out = document.getElementById('result');
 try {
-  const agent = await load();
+  // ?frame=https://<another site>/frame.html turns on incognito detection for Chromium browsers. Demo and tests only: a real
+  // page passes its own fixed URL, not one from the query string.
+  const agent = await load({ frame: new URLSearchParams(location.search).get('frame') });
   const r = await agent.get();
   document.getElementById('visitorId').textContent = r.visitorId;
   out.textContent = JSON.stringify(r, null, 2);

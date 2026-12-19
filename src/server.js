@@ -93,7 +93,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         json(200, { visitorId, visits: store.visits(visitorId, { limit }) });
         return;
       }
-      const staticFiles = { '/': [join(root, 'public', 'index.html'), 'text/html; charset=utf-8'], '/agent.js': [join(root, 'public', 'agent.js'), 'text/javascript; charset=utf-8'] };
+      const staticFiles = { '/': [join(root, 'public', 'index.html'), 'text/html; charset=utf-8'], '/agent.js': [join(root, 'public', 'agent.js'), 'text/javascript; charset=utf-8'], '/frame.html': [join(root, 'public', 'frame.html'), 'text/html; charset=utf-8'] };
       if (pathname === '/fp.esm.js' || pathname === '/botd.esm.js') {
         const pkg = pathname === '/fp.esm.js' ? '@fingerprintjs/fingerprintjs' : '@fingerprintjs/botd';
         const main = require.resolve(pkg);

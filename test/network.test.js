@@ -32,6 +32,20 @@ test('openGeo merges ASN, country and anonymous-IP records', () => {
   assert.equal(openGeo([fx('GeoLite2-ASN-Test.mmdb')])('1.128.0.1').anonymous, null, 'no Anonymous-IP database: unknown, not "clean"');
 });
 
+// Real (not test) databases, e.g. the free DB-IP Lite ASN + Country files (MaxMind format, CC-BY-4.0): GEO_DB=asn.mmdb,country.mmdb
+test('openGeo on real databases (GEO_DB)', { skip: !process.env.GEO_DB && 'GEO_DB not set' }, () => {
+  const real = openGeo(process.env.GEO_DB.split(','));
+  const google = real('8.8.8.8');
+  assert.deepEqual([google.asn, google.country], [15169, 'US']);
+  assert.match(google.asnOrg, /google/i); // 'Google LLC' in DB-IP, 'GOOGLE' in GeoLite2
+  assert.equal(real('2001:4860:4860::8888').asn, 15169);
+  const vnpt = real('14.160.0.1'), viettel = real('27.72.0.1');
+  assert.deepEqual([vnpt.asn, vnpt.country, viettel.asn, viettel.country], [45899, 'VN', 7552, 'VN']);
+  assert.equal(detectVpn(vnpt, 'Asia/Saigon', now).result, false);
+  assert.equal(detectVpn(vnpt, 'Europe/Berlin', now).methods.timezoneMismatch, true);
+  for (const ip of ['10.0.0.1', '127.0.0.1', '::1']) assert.equal(real(ip), null, ip);
+});
+
 test('detectVpn: timezone offset against the IP country, and known VPN ranges', () => {
   const se = { asn: 29518, country: 'SE', anonymous: [] };
   assert.deepEqual(detectVpn(se, 'Europe/Stockholm', now), { result: false, methods: { timezoneMismatch: false, publicVPN: false, osMismatch: null } });

@@ -1,6 +1,8 @@
 import { describe, test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
+import fs, { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { createServer } from '../src/server.js';
 import { openStore } from '../src/store.js';
@@ -25,9 +27,9 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await human?.close(); await app?.close(); store?.close(); });
 
-async function visit(ctx) {
-  const p = await ctx.newPage();
-  await p.goto(base + '/');
+async function visit(ctx, path = '/', p = null) {
+  p ??= await ctx.newPage();
+  await p.goto(base + path);
   await p.waitForFunction(() => window.__fp, null, { timeout: 30000 });
   const r = await p.evaluate(() => window.__fp);
   assert.ok(!r.error, 'agent error: ' + r.error);
@@ -96,6 +98,26 @@ test('different device (spoofed GPU/canvas/audio) -> new visitorId', async () =>
   assert.equal(r.ev.method, 'new');
   assert.equal(known.has(r.visitorId), false);
   await ctx.close();
+});
+
+test('InPrivate window is reported as incognito when a frame from another site is configured', async () => {
+  const path = '/?frame=' + encodeURIComponent(base.replace('localhost', '127.0.0.1') + '/frame.html'); // 127.0.0.1 is another site
+  const normal = await browser.newContext({ ignoreHTTPSErrors: true });
+  const a = await visit(normal, path), plain = await visit(normal);
+  await normal.close();
+  assert.equal(a.ev.incognito, false);
+  assert.equal(plain.ev.incognito, null, 'no frame configured: Chromium cannot tell');
+  // --inprivate opens the first window of a persistent profile as a real InPrivate window (pages created later are normal).
+  const dir = mkdtempSync(join(tmpdir(), 'visitorprint-inprivate-'));
+  const inprivate = await chromium.launchPersistentContext(dir, { channel: 'msedge', headless: true, ignoreHTTPSErrors: true, args: ['--inprivate'] });
+  try {
+    const b = await visit(inprivate, path, inprivate.pages()[0]);
+    assert.equal(b.ev.incognito, true);
+    assert.equal(b.ev.method, 'fuzzy');
+    assert.equal(b.visitorId, a.visitorId, 'InPrivate recognised as the same visitor (score ' + b.confidence.score + ')');
+    const c = await visit(inprivate, path);
+    assert.equal(c.ev.incognito, false, 'a normal window of the same profile');
+  } finally { await inprivate.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('non-automated browser is not flagged as bot', async () => {
