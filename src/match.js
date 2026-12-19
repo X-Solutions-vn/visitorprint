@@ -34,6 +34,15 @@ export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } =
   if (typeof headerOrder === 'string' && headerOrder.length) signals.headerOrder = h12(headerOrder);
   return signals;
 }
+// A candidate from another network reaches WIDE_THRESHOLD only with the visit's browser (a gate) and canvas (weight 10: over
+// 5% of any visit's total, 116 on Edge 159). The store looks those up by these two (wideKey, indexed), and on any network
+// ranks first the visitors that also share every signal of weight 6 or more (heavyKey), so a busy carrier's or /24's other
+// visitors cannot crowd a returning one out of the candidate limit.
+const HEAVY = ['uaFamily', ...Object.keys(WEIGHTS).filter(key => WEIGHTS[key] >= 6)];
+export function matchKeys(signals) {
+  const key = names => h12(JSON.stringify(names.map(name => signals?.[name] ?? null)));
+  return { wideKey: key(['uaFamily', 'canvas']), heavyKey: key(HEAVY) };
+}
 export function similarity(a, b) {
   if (GATES.some(key => a[key] !== undefined && b[key] !== undefined && a[key] !== b[key])) return 0;
   let total = 0, equal = 0;

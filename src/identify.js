@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { detect, detectors } from '@fingerprintjs/botd';
-import { signalsFrom, bestMatch, THRESHOLD, WIDE_THRESHOLD } from './match.js';
+import { signalsFrom, bestMatch, matchKeys, THRESHOLD, WIDE_THRESHOLD } from './match.js';
 import { detectVpn, ipv6Groups } from './network.js';
 
 export const MIN_SIGNALS = 10;
@@ -101,9 +101,10 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       const ua = userAgent ?? '';
       const handheld = /Mobi|Android|iPhone|iPad|iPod/.test(ua) || (/Macintosh|X11; Linux/.test(ua) && body.components.touchSupport?.value?.maxTouchPoints > 0);
       const since = now - candidateDays * 86400000;
+      const { wideKey, heavyKey } = matchKeys(signals);
       const [nearCandidates, wideCandidates] = await Promise.all([
-        store.candidates({ ipPrefix: prefix, ja4: null, since, perVisitor: 3 }),
-        handheld ? [] : store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3 }),
+        store.candidates({ ipPrefix: prefix, ja4: null, since, perVisitor: 3, heavyKey }),
+        handheld ? [] : store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3, heavyKey, wideKey }),
       ]);
       const near = bestMatch(signals, nearCandidates, threshold);
       const wide = bestMatch(signals, wideCandidates, Math.max(threshold, wideThreshold));

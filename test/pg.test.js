@@ -8,6 +8,7 @@ import pg from 'pg';
 import { openStore, openPgStore } from '../src/store.js';
 import { createServer } from '../src/server.js';
 import { identify } from '../src/identify.js';
+import { matchKeys } from '../src/match.js';
 
 const url = process.env.TEST_DATABASE_URL;
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/edge-identify-body.json', import.meta.url), 'utf8'));
@@ -42,13 +43,14 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
         const asn = asns[i % 5 % 3];
         // Timestamps repeat (ties broken by insertion order); text with a NUL and non-ASCII must survive the JSON column.
         events.push({ requestId: 'r' + i, visitorId: 'V' + (i * 7 % 23), timestamp: 1_700_000_000_000 + (i * 13 % 40), ipPrefix: prefixes[i % 3],
-          ja4: ja4s[i % 4], ipInfo: asn === null ? null : { asn }, signals: { k: 'v' + i }, linkedId: 'ünï\u0000' + i });
+          ja4: ja4s[i % 4], ipInfo: asn === null ? null : { asn }, signals: { uaFamily: 'u' + (i % 2), canvas: 'c' + (i % 3), fonts: 'f' + (i % 5), k: 'v' + i }, linkedId: 'ünï\u0000' + i });
       }
       for (const e of events) { lite.saveEvent(e); await store.saveEvent(e); }
       await assert.rejects(store.saveEvent({ ...events[0], visitorId: 'changed' }), { code: '23505' });
+      const keys = [{}, matchKeys(events[0].signals), { heavyKey: matchKeys(events[7].signals).heavyKey }, { wideKey: matchKeys(events[1].signals).wideKey }];
       for (const ipPrefix of [...prefixes, '192.0.2']) for (const asn of [...asns, 1]) for (const ja4 of [...ja4s, 't13d1516h2_8daaf6152771_000000000000'])
-        for (const [since, limit, perVisitor] of [[0, 500, 1], [1_700_000_000_020, 500, 3], [0, 5, 3], [1_700_000_000_039, 2, 1]]) {
-          const q = { ipPrefix, asn, ja4, since, limit, perVisitor };
+        for (const [since, limit, perVisitor] of [[0, 500, 1], [1_700_000_000_020, 500, 3], [0, 5, 3], [1_700_000_000_039, 2, 1]]) for (const key of keys) {
+          const q = { ipPrefix, asn, ja4, since, limit, perVisitor, ...key };
           assert.deepEqual(await store.candidates(q), lite.candidates(q), JSON.stringify(q));
         }
       for (let v = 0; v < 24; v++) {

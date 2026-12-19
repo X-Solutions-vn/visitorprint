@@ -72,7 +72,12 @@ Mac User-Agent and pass), `linkedId`, `tag` and the hashed signals. Decrypt a se
    its User-Agent is Chrome's) the signals it randomises per session are left out: canvas, audio, plugins, CPU count and
    memory. A candidate from the same /24 needs a
    score ≥ 0.85; one that shares only the ASN or the JA4 needs ≥ 0.95, because thousands of browsers share those (see
-   Accuracy). The best score that passes its bar reuses the old ID. Phones and tablets (a mobile User-Agent, or a Mac or
+   Accuracy), so those are looked up, through an index, among visits with the visitor's browser and canvas only (when both
+   visits have a canvas, 0.95 needs both). On every network the visitors sharing all heavy signals (browser, canvas, WebGL, audio, fonts,
+   font preferences, JA4) are compared first, so a busy network does not push a returning visitor out of the 500 candidate
+   visits: with 100,000 other visitors of one ASN in the window, one coming back on another /24 was matched in under 1 ms
+   (before, it got a new visitorId and the lookup took 1.4 s). The best score that passes its bar reuses the old ID.
+   Phones and tablets (a mobile User-Agent, or a Mac or
    Linux User-Agent with a touch screen: iPadOS Safari, an Android tablet showing the desktop site) get no ASN or JA4
    candidates: every unit of a model sends the same signals, so strangers with that model on one carrier, or anywhere
    through the JA4, would merge.
@@ -93,11 +98,12 @@ in an incognito window or after clearing site data. Shares of the 22,667 visits 
 | Candidates and bars | Same visitorId | Another browser's | New visitorId | First visits merged | visitorIds per browser |
 | --- | --- | --- | --- | --- | --- |
 | Same /24 only (no JA4), 0.85 | 71.3% | 1.5% | 27.2% | 2.5% | 4.65 |
-| Same /24, ASN or JA4, all at 0.85 | 77.9% | 8.1% | 14.0% | 11.4% | 3.02 |
-| **Same /24 at 0.85, ASN or JA4 only at 0.95 (default)** | **79.7%** | **1.7%** | 18.6% | 3.3% | 3.58 |
-| Same /24 at 0.85, ASN or JA4 only at 0.90 | 80.7% | 4.1% | 15.2% | 5.9% | 3.16 |
-| Same /24 at 0.80, ASN or JA4 only at 0.95 | 80.9% | 1.7% | 17.3% | 3.4% | 3.42 |
+| Same /24, ASN or JA4, all at 0.85 | 78.1% | 8.9% | 13.1% | 12.1% | 2.91 |
+| **Same /24 at 0.85, ASN or JA4 only at 0.95 (default)** | **80.3%** | **1.7%** | 18.0% | 3.3% | 3.50 |
+| Same /24 at 0.85, ASN or JA4 only at 0.90 | 81.2% | 4.5% | 14.3% | 6.4% | 3.04 |
+| Same /24 at 0.80, ASN or JA4 only at 0.95 | 81.5% | 1.7% | 16.8% | 3.4% | 3.34 |
 
+Candidates from other networks are looked up by browser and canvas in every row, as the server does.
 "First visits merged" is the share of 2,273 first visits (or returns after 30+ days) given an existing browser's ID. For
 comparison, a hash of all signals (the visitorId of open-source FingerprintJS) stays the same for 51.8% of returning visits and
 merges 2.2% of first visits. A proxy, not production accuracy: 2016 signals (Flash fonts, no audio; 75% of rows lack WebGL),
@@ -204,7 +210,7 @@ each private window keeps its browser's visitor ID and that engines are never me
 skipped. `test/p0f.e2e.test.js` asks a real p0f (`P0F_SOCKET`, Linux; passes in
 WSL with p0f 3.09b started as root with `p0f -i any -s /run/p0f.sock`, run by a Linux build of Node).
 `test/pg.test.js` needs a Postgres server (`TEST_DATABASE_URL=postgres://...`; passes on PostgreSQL 18.7) and works in a
-throw-away schema: the Postgres store returns the same candidates, visits and events as SQLite for 200 events and 320 candidate
+throw-away schema: the Postgres store returns the same candidates, visits and events as SQLite for 200 events and 1,280 candidate
 queries, four processes starting together create the table once (without the advisory lock 45 of 60 such starts failed), two
 servers on one database recognise each other's visitor, and simultaneous first visits handled by two processes get one
 visitorId. Measured with two real server processes on one database, 40 pairs of simultaneous first visits from one /24, one
@@ -213,7 +219,7 @@ from one /24 at once took 1.2 s (0.9 s before), from 300 /24s 0.2 s either way.
 `test/bench.test.js` checks the benchmark's dump parser and replay on made-up rows. The benchmark itself needs the data:
 download `extension1.txt.tar.gz` and `extension2.txt.tar.gz` from the FP-Stalker repository (AGPL-3.0; the data is not copied
 here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.85] [--wide 0.95]`
-(2.5 to 3.5 minutes on one PC).
+(about 15 seconds on one PC).
 
 ## Not covered (compared with Fingerprint Pro)
 
@@ -248,6 +254,9 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
 - The Server API reads events and visit histories only: it cannot update an event, search events or delete a visitor. The
   database is yours: `DELETE FROM events WHERE visitor_id = ?` (`$1` on Postgres) removes one visitor's data.
 - No rate limiting and no data-retention job.
+- No schema migrations: a database created before the `wide_key` and `heavy_key` columns (2026-12-20) fails to open until
+  `ALTER TABLE events ADD COLUMN wide_key TEXT` and the same for `heavy_key` are run; its older events are then candidates
+  only on their own /24 until they are 30 days old.
 - Requests from one /24 are identified one at a time (on Postgres across all server processes), so that two first visits
   of a browser arriving together (two tabs) get one visitorId. Visitors behind one carrier-grade NAT therefore queue.
 

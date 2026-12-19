@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { openStore } from '../src/store.js';
+import { signalsFrom } from '../src/match.js';
 import { MIN_SIGNALS, ipPrefix, signToken, verifyToken, detectBot, checkTampering, identify } from '../src/identify.js';
 
 const now = 1_700_000_000_000;
@@ -80,6 +81,27 @@ test('a candidate from the same /24 needs 0.85, one sharing only the ASN or JA4 
     // The best score that passes its bar wins: an identical visitor sharing the JA4 beats the 0.93 one on this /24.
     assert.equal((await visit('198.51.100.8')).visitorId, home.visitorId);
   } finally { store.close(); }
+});
+
+test('a returning visitor is found among more newer visitors of its /24 or ASN than the candidate limit', async () => {
+  // A busy network: 600 strangers with the visitor's browser, JA4 and canvas but other fonts and audio (0.86 against it), and
+  // 300 with another canvas, all seen after it. Before, only the latest 500 candidate rows were compared: the visitor got a
+  // stranger's ID on its /24 and a new one on another /24.
+  const ja4 = 't13d1516h2_8daaf6152771_cca3cc876f32', userAgent = 'Mozilla/5.0 Edge';
+  for (const returnIp of ['203.0.113.250', '198.51.100.7']) {
+    const store = openStore(':memory:');
+    try {
+      const visit = async (ip, at) => (await identify({ store, body: structuredClone(fixture), ip, ja4, ipInfo: { asn: 64500 }, userAgent, tokenSecret: secret, now: at })).event;
+      const first = await visit('203.0.113.7', now - 86400000);
+      for (let i = 0; i < 900; i++) {
+        const components = structuredClone(fixture.components);
+        for (const name of i < 600 ? ['fonts', 'audio'] : ['canvas']) components[name] = { value: name + i };
+        store.saveEvent({ requestId: 's' + i, visitorId: 's' + i, timestamp: now - 1000 + i, ipPrefix: '203.0.113', ja4, ipInfo: { asn: 64500 }, signals: signalsFrom({ components, ja4, userAgent }) });
+      }
+      const back = await visit(returnIp, now);
+      assert.deepEqual([back.method, back.visitorId], ['fuzzy', first.visitorId], returnIp);
+    } finally { store.close(); }
+  }
 });
 
 test('phones and tablets match only on their own /24: every unit of one model looks the same', async () => {

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openStore } from '../src/store.js';
+import { matchKeys } from '../src/match.js';
 
 function ev(overrides = {}) {
   return { requestId: 'r1', visitorId: 'A', timestamp: 100, ipPrefix: '203.0.113', ja4: 'jaA', signals: { k: 'value' }, ip: null, userAgent: null, url: null, confidence: null, visitorFound: null, method: null, bot: null, tampering: null, ...overrides };
@@ -24,6 +25,22 @@ test('round-trip, duplicate IDs, visitors and candidates', () => {
     store.saveEvent(ev({requestId:'x2',visitorId:'X',timestamp:200,ipPrefix:'10.0.0',signals:{s:'outside'}}));
     assert.deepEqual(store.candidates({ipPrefix:'203.0.113',ja4:null,since:0}).find(x=>x.visitorId==='X'), {visitorId:'X',signals:{s:'inFilter'}});
     assert.deepEqual(store.candidates({ipPrefix:null,ja4:null,since:0}), []);
+  } finally { store.close(); }
+});
+
+test('candidates: wideKey keeps the events with that browser and canvas, heavyKey ranks its visitors first', () => {
+  const store = openStore(':memory:');
+  try {
+    const signals = (canvas, fonts) => ({ uaFamily: 'u', canvas, fonts });
+    store.saveEvent(ev({ requestId: 'h', visitorId: 'H', timestamp: 1, ipPrefix: 'other', signals: signals('c', 'f') }));
+    store.saveEvent(ev({ requestId: 'w', visitorId: 'W', timestamp: 2, ipPrefix: 'other', signals: signals('c', 'g') }));
+    store.saveEvent(ev({ requestId: 'x', visitorId: 'X', timestamp: 3, ipPrefix: 'other', signals: signals('d', 'f') }));
+    const keys = matchKeys(signals('c', 'f'));
+    const ids = o => store.candidates({ ipPrefix: null, ja4: 'jaA', since: 0, ...o }).map(c => c.visitorId);
+    assert.deepEqual(ids({}), ['X', 'W', 'H']);
+    assert.deepEqual(ids({ heavyKey: keys.heavyKey }), ['H', 'X', 'W']);
+    assert.deepEqual(ids(keys), ['H', 'W']);
+    assert.deepEqual(ids({ ...keys, limit: 1 }), ['H']);
   } finally { store.close(); }
 });
 
