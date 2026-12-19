@@ -230,12 +230,12 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   `stored` back on the first site, the same visitorId in an Incognito tab; Mi Browser on the same phone got its own
   visitorId). With one phone of each model, two physical phones of one model were not compared. Two iPhone 17 Pro
   Simulators (iOS 26.5 Safari, one Mac) sent the same 37 signals (score 1); visiting from two /24s of one ASN they got two
-  visitorIds. The Redmi stood in for a second unit of itself (over USB, the server playing two /24s of one ASN): an
-  Incognito tab on the other /24 sent the same 40 signals (score 1) and got a new visitorId, where the ASN candidates alone
-  would have merged it; back on the first /24 it got the first visitorId by fuzzy match. The iPhone did the same through two
-  quick tunnels: on the other /24, with no stored ID there, it sent the same 37 signals (score 1) and got a new visitorId,
-  and its signals scored 0 against the Redmi's on one /24. The end-to-end test does the same
-  with two emulated phones in Edge.
+  visitorIds. Each physical phone also stood in for a second unit of itself. That is the hardest case: two units of a model
+  are at most as alike as one unit with itself, and phones get no ASN or JA4 candidates whatever their score. With the
+  server playing two /24s of one ASN, the Redmi in an Incognito tab and the iPhone without its stored ID sent the same
+  signals on the other /24 (40 and 37, score 1) and got a new visitorId, where the ASN candidates alone would have merged
+  them; the Redmi got its first visitorId back on its own /24 by fuzzy match, and the iPhone's signals scored 0 against the
+  Redmi's on one /24. The end-to-end test does the same with two emulated phones in Edge.
 - Incognito on Chromium needs `frame.html` on a second registrable domain and cannot be told apart from blocked third-party
   cookies.
 - The free VPN lists catch commercial VPN servers, hosting ranges and Tor exits, not residential proxies or a VPN on a home
