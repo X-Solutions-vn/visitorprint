@@ -97,6 +97,10 @@ test('phones and tablets match only on their own /24: every unit of one model lo
   assert.deepEqual(await visits(ANDROID, 5), ['new', 'another id', 'fuzzy']);
   assert.deepEqual(await visits(MAC, 5), ['new', 'another id', 'fuzzy'], 'iPadOS: a Mac User-Agent with a touch screen');
   assert.deepEqual(await visits(MAC, 0), ['new', 'fuzzy', 'fuzzy'], 'a Mac still matches on other networks');
+  const LINUX = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
+  const WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
+  assert.deepEqual(await visits(LINUX, 5), ['new', 'another id', 'fuzzy'], 'an Android tablet showing the desktop site');
+  assert.deepEqual(await visits(WINDOWS, 10), ['new', 'fuzzy', 'fuzzy'], 'a Windows laptop with a touch screen still matches on other networks');
 });
 
 test('simultaneous first visits of one browser get one visitorId, also with a store that answers later', async () => {

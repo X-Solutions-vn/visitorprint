@@ -71,9 +71,9 @@ mismatch, HTTP/2 stack of another browser than the UA claims), `linkedId`, `tag`
    its User-Agent is Chrome's) the signals it randomises per session are left out: canvas, audio, plugins, CPU count and
    memory. A candidate from the same /24 needs a
    score ≥ 0.85; one that shares only the ASN or the JA4 needs ≥ 0.95, because thousands of browsers share those (see
-   Accuracy). The best score that passes its bar reuses the old ID. Phones and tablets (a mobile User-Agent, or iPadOS
-   Safari: a Mac User-Agent with a touch screen) get no ASN or JA4 candidates: every unit of a model sends the same signals,
-   so strangers with that model on one carrier would merge.
+   Accuracy). The best score that passes its bar reuses the old ID. Phones and tablets (a mobile User-Agent, or a Mac or
+   Linux User-Agent with a touch screen: iPadOS Safari, an Android tablet showing the desktop site) get no ASN or JA4
+   candidates: every unit of a model sends the same signals, so strangers with that model on one carrier would merge.
 3. **New ID** otherwise, confidence = 1 − best score.
 
 Phones held upright also send `phoneScreen`: viewport width in CSS px times zoom, and the pixel ratio. FingerprintJS leaves the
