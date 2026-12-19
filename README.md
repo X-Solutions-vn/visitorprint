@@ -71,7 +71,9 @@ mismatch, HTTP/2 stack of another browser than the UA claims), `linkedId`, `tag`
    its User-Agent is Chrome's) the signals it randomises per session are left out: canvas, audio, plugins, CPU count and
    memory. A candidate from the same /24 needs a
    score ≥ 0.85; one that shares only the ASN or the JA4 needs ≥ 0.95, because thousands of browsers share those (see
-   Accuracy). The best score that passes its bar reuses the old ID.
+   Accuracy). The best score that passes its bar reuses the old ID. Phones and tablets (a mobile User-Agent, or iPadOS
+   Safari: a Mac User-Agent with a touch screen) get no ASN or JA4 candidates: every unit of a model sends the same signals,
+   so strangers with that model on one carrier would merge.
 3. **New ID** otherwise, confidence = 1 − best score.
 
 Phones held upright also send `phoneScreen`: viewport width in CSS px times zoom, and the pixel ratio. FingerprintJS leaves the
@@ -89,18 +91,18 @@ in an incognito window or after clearing site data. Shares of the 22,667 visits 
 | Candidates and bars | Same visitorId | Another browser's | New visitorId | First visits merged | visitorIds per browser |
 | --- | --- | --- | --- | --- | --- |
 | Same /24 only (no JA4), 0.85 | 71.3% | 1.5% | 27.2% | 2.5% | 4.65 |
-| Same /24, ASN or JA4, all at 0.85 | 78.0% | 8.1% | 13.9% | 11.4% | 3.01 |
-| **Same /24 at 0.85, ASN or JA4 only at 0.95 (default)** | **79.8%** | **1.7%** | 18.5% | 3.3% | 3.57 |
-| Same /24 at 0.85, ASN or JA4 only at 0.90 | 80.8% | 4.1% | 15.1% | 5.9% | 3.15 |
-| Same /24 at 0.80, ASN or JA4 only at 0.95 | 81.0% | 1.7% | 17.2% | 3.4% | 3.41 |
+| Same /24, ASN or JA4, all at 0.85 | 77.9% | 8.1% | 14.0% | 11.4% | 3.02 |
+| **Same /24 at 0.85, ASN or JA4 only at 0.95 (default)** | **79.7%** | **1.7%** | 18.6% | 3.3% | 3.58 |
+| Same /24 at 0.85, ASN or JA4 only at 0.90 | 80.7% | 4.1% | 15.2% | 5.9% | 3.16 |
+| Same /24 at 0.80, ASN or JA4 only at 0.95 | 80.9% | 1.7% | 17.3% | 3.4% | 3.42 |
 
 "First visits merged" is the share of 2,273 first visits (or returns after 30+ days) given an existing browser's ID. For
 comparison, a hash of all signals (the visitorId of open-source FingerprintJS) stays the same for 51.8% of returning visits and
 merges 2.2% of first visits. A proxy, not production accuracy: 2016 signals (Flash fonts, no audio; 75% of rows lack WebGL),
 the timezone as a UTC offset, IPs hashed one per address, so a /24 holds only the browsers behind one address (behind a
 carrier-grade NAT it holds far more, which is why the same-network bar stays 0.85 although 0.80 did a little better here), no
-ASN, and the browser family in place of the JA4 (every user of a browser is a candidate). A browser that keeps its storage
-keeps its ID; the table is the worst case.
+ASN, and the browser family in place of the JA4 (every user of a browser is a candidate), and few phones (38 of the 1,819
+browsers, which match only on their own /24). A browser that keeps its storage keeps its ID; the table is the worst case.
 
 The 0.95 bar costs returning visitors on a new network: on the Edge test fixture a trip abroad (timezone, language and locale
 changed) scores 0.92 and a private window hiding fonts 0.93, so on another network without the stored ID they get a new
@@ -213,7 +215,8 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
 - No machine-learned matching: weights and thresholds are hand-set, checked on the tests and the offline replay above.
   Accuracy on live traffic is not measured (see the end of Accuracy for how).
 - Devices of one model look alike: phones of the same screen width (an iPhone 16 Pro and an iPhone 17 Pro are both 402 px
-  wide) and iOS version on one network merge when they have no stored ID. Safari, Firefox and Brave randomise or reduce
+  wide) and iOS version on one /24 merge when they have no stored ID (on other networks they are kept apart, at the cost
+  that a phone without its stored ID on a new network gets a new visitorId). Safari, Firefox and Brave randomise or reduce
   several signals; FingerprintJS skips canvas and audio on Safari 17+, and Brave's randomised signals are left out, so
   Safari and Brave visitors are told apart by fewer signals (a Safari Private window had every signal equal to the normal
   window). Brave was tried on Windows only; other Brave versions may randomise more.

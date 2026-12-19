@@ -91,10 +91,14 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     if (Object.keys(signals).length >= MIN_SIGNALS) {
       // Visitors from the same /24 (/64) match at `threshold`. Visitors sharing only the ASN or the JA4 are far more
       // numerous, so they must look almost identical (see bench/fpstalker.mjs). The best score that passes its bar wins.
+      // Not for phones and tablets: every unit of a model looks the same (one GPU, font set and screen; iOS Safari skips
+      // canvas and audio), so that would merge strangers with the same model on one carrier. They rely on the stored ID and
+      // their own network. iPadOS Safari sends a Mac User-Agent but has a touch screen; Macs report no touch points.
+      const handheld = /Mobi|Android|iPhone|iPad|iPod/.test(userAgent ?? '') || (/Macintosh/.test(userAgent ?? '') && body.components.touchSupport?.value?.maxTouchPoints > 0);
       const since = now - candidateDays * 86400000;
       const [nearCandidates, wideCandidates] = await Promise.all([
         store.candidates({ ipPrefix: prefix, ja4: null, since, perVisitor: 3 }),
-        store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3 }),
+        handheld ? [] : store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3 }),
       ]);
       const near = bestMatch(signals, nearCandidates, threshold);
       const wide = bestMatch(signals, wideCandidates, Math.max(threshold, wideThreshold));

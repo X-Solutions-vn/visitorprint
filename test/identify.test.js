@@ -78,6 +78,27 @@ test('a candidate from the same /24 needs 0.85, one sharing only the ASN or JA4 
   } finally { store.close(); }
 });
 
+test('phones and tablets match only on their own /24: every unit of one model looks the same', async () => {
+  // Visits with every signal equal from one carrier (ASN) and JA4: a first visit, another network, the first /24 again.
+  const visits = async (userAgent, maxTouchPoints) => {
+    const store = openStore(':memory:');
+    try {
+      const body = structuredClone(fixture);
+      body.components.touchSupport = { value: { maxTouchPoints, touchEvent: maxTouchPoints > 0, touchStart: maxTouchPoints > 0 } };
+      const visit = async ip => (await identify({ store, body: structuredClone(body), ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent, tokenSecret: secret, now })).event;
+      const first = await visit('203.0.113.7');
+      return [first, await visit('198.51.100.7'), await visit('203.0.113.9')].map(e => (e.visitorId === first.visitorId ? e.method : 'another id'));
+    } finally { store.close(); }
+  };
+  const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+  const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1';
+  const ANDROID = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36';
+  assert.deepEqual(await visits(IPHONE, 5), ['new', 'another id', 'fuzzy']);
+  assert.deepEqual(await visits(ANDROID, 5), ['new', 'another id', 'fuzzy']);
+  assert.deepEqual(await visits(MAC, 5), ['new', 'another id', 'fuzzy'], 'iPadOS: a Mac User-Agent with a touch screen');
+  assert.deepEqual(await visits(MAC, 0), ['new', 'fuzzy', 'fuzzy'], 'a Mac still matches on other networks');
+});
+
 test('simultaneous first visits of one browser get one visitorId, also with a store that answers later', async () => {
   const lite = openStore(':memory:');
   // Like Postgres: every call waits for the event loop before answering.
