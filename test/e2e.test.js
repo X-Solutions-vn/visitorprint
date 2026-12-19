@@ -114,6 +114,37 @@ test('phones alike in every signal but screen width get different visitorIds', a
   assert.equal(proAgain.visitorId, pro.visitorId, 'fresh storage, same phone: score ' + proAgain.confidence.score);
 });
 
+test('two phones of one model on two networks of one carrier get two visitorIds; a desktop browser is matched', async () => {
+  // Two fresh contexts with one emulated phone are two units of one model: every signal is equal. Each claims its own /24
+  // through X-Forwarded-For (the server trusts one proxy), geo puts every address in one ASN, and Edge sends one JA4.
+  const own = openStore(':memory:');
+  const server = createServer({ store: own, tokenSecret: 'e2e', apiKey: API, tls: TLS, trustProxy: 1, geo: () => ({ asn: 64500 }) });
+  const { port } = await server.listen(0, '127.0.0.1');
+  const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1';
+  const seen = async (ip, phone) => {
+    const ctx = await browser.newContext({ ignoreHTTPSErrors: true, extraHTTPHeaders: { 'x-forwarded-for': ip }, ...(phone && { isMobile: true, hasTouch: true, deviceScaleFactor: 3, viewport: { width: 402, height: 874 }, userAgent: IPHONE }) });
+    try {
+      const p = await ctx.newPage();
+      await p.goto('https://localhost:' + port + '/');
+      await p.waitForFunction(() => window.__fp, null, { timeout: 30000 });
+      const r = await p.evaluate(() => window.__fp);
+      assert.ok(!r.error, 'agent error: ' + r.error);
+      return { ...r, ev: own.getEvent(r.requestId) };
+    } finally { await ctx.close(); }
+  };
+  try {
+    const a = await seen('203.0.113.7', true), b = await seen('198.51.100.7', true), aAgain = await seen('203.0.113.9', true);
+    assert.equal(a.ev.ja4, b.ev.ja4);
+    assert.equal(b.ev.method, 'new', 'another unit of the model on another network of the carrier');
+    assert.notEqual(b.visitorId, a.visitorId);
+    assert.equal(aAgain.ev.method, 'fuzzy', 'the first phone without its stored ID, back on its own /24');
+    assert.equal(aAgain.visitorId, a.visitorId);
+    const pc = await seen('10.1.1.7', false), pcAgain = await seen('10.2.2.7', false);
+    assert.equal(pcAgain.ev.method, 'fuzzy', 'a desktop browser without its stored ID on another network of the carrier');
+    assert.equal(pcAgain.visitorId, pc.visitorId);
+  } finally { await server.close(); own.close(); }
+});
+
 test('InPrivate window is reported as incognito when a frame from another site is configured', async () => {
   const path = '/?frame=' + encodeURIComponent(base.replace('localhost', '127.0.0.1') + '/frame.html'); // 127.0.0.1 is another site
   const normal = await browser.newContext({ ignoreHTTPSErrors: true });

@@ -193,7 +193,8 @@ With `GEO_DB=asn.mmdb,country.mmdb` it also checks real databases (passes with D
 localStorage), cookie and localStorage cleared (restored from IndexedDB), fresh context with a different timezone, locale and
 window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new visitor), an InPrivate window (incognito with a
 frame on 127.0.0.1, same visitor), a non-automated browser (not flagged as a bot) and phones (mobile emulation) that differ
-only in screen width (two models, two visitor IDs). It is skipped when Edge is not installed. `test/proxy.e2e.test.js` puts the real fingerproxy binary in front
+only in screen width (two models, two visitor IDs), and two units of one phone model on two networks of one carrier
+(two visitor IDs; a desktop browser on those networks is matched). It is skipped when Edge is not installed. `test/proxy.e2e.test.js` puts the real fingerproxy binary in front
 (`FINGERPROXY_BIN=/path/to/fingerproxy`) and checks JA4, HTTP/2 and incognito with Edge, Firefox (normal and private) and WebKit
 (on-disk profile and private session) and Brave (`BRAVE_BIN`; two profiles and a private window, passes with Brave 1.101), that
 each private window keeps its browser's visitor ID and that engines are never merged; browsers that are not installed are
@@ -225,7 +226,8 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   visitor, `stored` on reload, the same visitorId in a Private tab by fuzzy match with score 1) and a Redmi Note 8 Pro with
   Android 11 (Chrome 159: a new visitor, the same visitorId by fuzzy match with score 1 on another site with no stored ID,
   `stored` back on the first site, the same visitorId in an Incognito tab; Mi Browser on the same phone got its own
-  visitorId). With one phone of each model, two phones of one model were not compared.
+  visitorId). With one phone of each model, two physical phones of one model were not compared; the end-to-end test
+  compares two emulated ones.
 - Incognito on Chromium needs `frame.html` on a second registrable domain and cannot be told apart from blocked third-party
   cookies.
 - The free VPN lists catch commercial VPN servers, hosting ranges and Tor exits, not residential proxies or a VPN on a home
