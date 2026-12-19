@@ -92,9 +92,10 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       // Visitors from the same /24 (/64) match at `threshold`. Visitors sharing only the ASN or the JA4 are far more
       // numerous, so they must look almost identical (see bench/fpstalker.mjs). The best score that passes its bar wins.
       // Not for phones and tablets: every unit of a model looks the same (one GPU, font set and screen; iOS Safari skips
-      // canvas and audio), so that would merge strangers with the same model on one carrier. They rely on the stored ID and
-      // their own network. Tablets showing the desktop site send a desktop User-Agent with a touch screen: iPadOS Safari a
-      // Mac one (Macs report no touch points), Android Chrome a Linux one (a Linux laptop with a touch screen counts too).
+      // canvas and audio), so that would merge strangers with the same model on one carrier, or anywhere through the JA4
+      // (one per OS and browser version). They rely on the stored ID and their own network. Tablets showing the desktop
+      // site send a desktop User-Agent with a touch screen: iPadOS Safari a Mac one (Macs report no touch points), Android
+      // Chrome a Linux one (a Linux laptop with a touch screen counts too).
       const ua = userAgent ?? '';
       const handheld = /Mobi|Android|iPhone|iPad|iPod/.test(ua) || (/Macintosh|X11; Linux/.test(ua) && body.components.touchSupport?.value?.maxTouchPoints > 0);
       const since = now - candidateDays * 86400000;
