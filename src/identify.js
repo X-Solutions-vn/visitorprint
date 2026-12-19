@@ -47,7 +47,9 @@ export function checkTampering(input = {}) {
   if (typeof botd?.userAgent?.value === 'string' && botd.userAgent.value !== userAgent) reasons.push('ua_header_mismatch');
   if (typeof ja4 === 'string' && /Mozilla\/5\.0/.test(userAgent ?? '') && ja4.slice(8, 10) === '00') reasons.push('tls_ua_mismatch');
   const platform = components?.platform?.value;
-  if (typeof platform === 'string' && ((userAgent?.includes('Windows') && !platform.startsWith('Win')) || (userAgent?.includes('Macintosh') && !platform.startsWith('Mac')) || (userAgent?.includes('Linux') && !userAgent.includes('Android') && !platform.startsWith('Linux')))) reasons.push('platform_mismatch');
+  // An iPhone showing the desktop site (measured on iOS 27.3 Safari) and iPadOS Safari by default send a Mac User-Agent,
+  // and FingerprintJS reports iPhone or iPad there.
+  if (typeof platform === 'string' && ((userAgent?.includes('Windows') && !platform.startsWith('Win')) || (userAgent?.includes('Macintosh') && !/^(Mac|iPhone|iPad|iPod)/.test(platform)) || (userAgent?.includes('Linux') && !userAgent.includes('Android') && !platform.startsWith('Linux')))) reasons.push('platform_mismatch');
   // HTTP/2 pseudo-header order is fixed per network stack (measured on Edge 159 and Firefox 159 through fingerproxy).
   const pseudoOrder = typeof http2 === 'string' ? http2.split('|')[3] : undefined;
   const expectedOrder = /Firefox\//.test(userAgent ?? '') ? 'm,p,a,s' : /Chrome\//.test(userAgent ?? '') ? 'm,a,s,p' : null;

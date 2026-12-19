@@ -58,7 +58,8 @@ curl -H "Auth-API-Key: $API_KEY" "https://your-site.example/visitors/<visitorId>
 The event holds `visitorId`, `method` (`stored` | `fuzzy` | `new`), `confidence.score`, `ip`, `ja4`, `http2`, `headerOrder`,
 `ipInfo` (ASN, country, anonymous-IP flags, `relay`), `tcp` (p0f's OS guess), `vpn`, `incognito`, `userAgent`, `bot` (BotD verdict recomputed on the server),
 `tampering` (BotD missing, UA header differs from the browser, a browser UA over a TLS client that offers no ALPN, platform
-mismatch, HTTP/2 stack of another browser than the UA claims), `linkedId`, `tag` and the hashed signals. Decrypt a sealed result with `unseal()` from
+mismatch, HTTP/2 stack of another browser than the UA claims; an iPhone showing the desktop site and iPadOS Safari send a
+Mac User-Agent and pass), `linkedId`, `tag` and the hashed signals. Decrypt a sealed result with `unseal()` from
 `src/seal.js` (accepts several keys for rotation) and check webhooks with `verifyWebhook()`.
 
 ## How a visitor is identified

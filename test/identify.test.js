@@ -39,6 +39,10 @@ test('BotD detection and tampering', () => {
   assert.deepEqual(checkTampering({ components: {}, botd: {}, userAgent: 'Mozilla/5.0 Chrome', ja4: nodeJa4, bot: notDetected }).reasons, ['tls_ua_mismatch']);
   assert.deepEqual(checkTampering({ components: { platform: { value: 'Win32' } }, botd: null, userAgent: 'Mozilla/5.0 (Macintosh)', ja4: null, bot: detectBot(null) }).reasons, ['botd_missing', 'platform_mismatch']);
   assert.deepEqual(checkTampering({ components: { platform: { value: 'Win32' } }, botd: {}, userAgent: 'Android Linux', ja4: null, bot: notDetected }).reasons, []);
+  // An iPhone showing the desktop site and iPadOS Safari send a Mac User-Agent; FingerprintJS reports the device.
+  const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Safari/605.1.15';
+  for (const value of ['MacIntel', 'iPhone', 'iPad']) assert.deepEqual(checkTampering({ components: { platform: { value } }, botd: {}, userAgent: mac, ja4: null, bot: notDetected }).reasons, [], value);
+  assert.deepEqual(checkTampering({ components: { platform: { value: 'Linux armv8l' } }, botd: {}, userAgent: mac, ja4: null, bot: notDetected }).reasons, ['platform_mismatch']);
 });
 
 test('fuzzy match compares the last 3 visits of a candidate, not only the latest', async () => {
