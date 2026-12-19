@@ -43,7 +43,7 @@ test('HTTP identify, cookie, API, validation, static files and proxy headers', a
   });
   await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
   const receiverUrl = 'http://127.0.0.1:' + receiver.address().port;
-  const app = createServer({ store, tokenSecret: secret, apiKey, sealKey, webhook: { url: receiverUrl, secret: 'hook-secret' }, trustProxy: true });
+  const app = createServer({ store, tokenSecret: secret, apiKey, sealKey, webhook: { url: receiverUrl, secret: 'hook-secret' }, trustProxy: true, ja4Header: 'x-ja4' });
   const { url } = await start(app);
   t.after(async () => { await app.close(); await new Promise(resolve => receiver.close(resolve)); store.close(); });
 
@@ -106,7 +106,7 @@ test('TLS captures ClientHello JA4 and rejects junk without affecting later requ
   assert.match(response.headers['set-cookie'][0], /; Secure/);
 });
 
-test('JA4 from the header the edge sets (Cloudflare cf-ja4), not from one the client sends', async t => {
+test('JA4 only from the header named in ja4Header; behind a proxy without one, no header is read', async t => {
   const store = openStore(':memory:');
   const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: 1, ja4Header: 'CF-JA4' });
   const { url } = await start(app);
@@ -117,4 +117,10 @@ test('JA4 from the header the edge sets (Cloudflare cf-ja4), not from one the cl
     ja4s.push(store.getEvent(JSON.parse(res.body).requestId).ja4);
   }
   assert.deepEqual(ja4s, ['t13d1516h2_8daaf6152771_cca3cc876f32', null]);
+  // Through a real Cloudflare quick tunnel a client's own x-ja4 and cf-ja4 reached the server unchanged.
+  const plain = createServer({ store, tokenSecret: secret, apiKey, trustProxy: 1 });
+  const { url: plainUrl } = await start(plain);
+  t.after(() => plain.close());
+  const res = await call(plainUrl + '/identify', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.23', 'x-ja4': 't13d1516h2_8daaf6152771_cca3cc876f32', 'cf-ja4': 't13d1516h2_8daaf6152771_cca3cc876f32' }, data: JSON.stringify(fixture) });
+  assert.equal(store.getEvent(JSON.parse(res.body).requestId).ja4, null);
 });

@@ -16,14 +16,14 @@ import { openGeo, openP0f } from './network.js';
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const require = createRequire(import.meta.url);
 
-// Only the JA4 header the edge itself sets can be trusted: fingerproxy overwrites X-JA4-Fingerprint but passes a client's
-// x-ja4; Cloudflare's "Add bot protection headers" sends cf-ja4.
-export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : 'x-ja4', geo = null, p0f = null, cookieName = '_fpv' } = {}) {
+// A JA4 header is read only from fingerproxy or when named (ja4Header): proxies pass on headers a client sends itself
+// (through Cloudflare a client's own x-ja4 and cf-ja4 reached the server), so name only one the edge always overwrites.
+export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv' } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
   // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
   // so the client is that many entries from the right); true trusts the whole header (left-most entry, spoofable).
   const hops = trustProxy === true ? Infinity : Math.max(fingerproxy ? 1 : 0, Math.trunc(Number(trustProxy)) || 0);
-  ja4Header = ja4Header.toLowerCase();
+  ja4Header = ja4Header ? ja4Header.toLowerCase() : null;
   const rawSockets = new Set();
   const server = createHttpServer(async (req, res) => {
     const json = (status, value, headers = {}) => {
@@ -49,7 +49,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         catch { json(400, { error: 'invalid_json' }); return; }
         const forwarded = hops && typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',').map(value => value.trim()).filter(Boolean) : [];
         const ip = forwarded.length ? forwarded[Math.max(0, forwarded.length - hops)] : (req.socket.fpRemoteAddress ?? req.socket.remoteAddress ?? null);
-        const edgeJa4 = hops && !req.socket.ja4 && typeof req.headers[ja4Header] === 'string' ? req.headers[ja4Header] : null;
+        const edgeJa4 = hops && ja4Header && !req.socket.ja4 && typeof req.headers[ja4Header] === 'string' ? req.headers[ja4Header] : null;
         const ja4 = req.socket.ja4 ?? edgeJa4;
         // fingerproxy sets X-HTTP2-Fingerprint only on HTTP/2 and passes a client's own copy through on HTTP/1.1, so it counts
         // only when the client offered h2 first (fingerproxy then always speaks h2).

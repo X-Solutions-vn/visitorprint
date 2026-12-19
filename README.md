@@ -6,7 +6,7 @@ FingerprintJS v5 and BotD (both MIT) in the browser, a JA4 TLS fingerprint taken
 hosting / iCloud Private Relay ranges from free IP lists, the TCP-stack OS from a [p0f](https://lcamtuf.coredump.cx/p0f3/) daemon,
 a persistent signed visitor ID, and fuzzy matching on the backend in SQLite or Postgres. Node 26 standard library (`node:sqlite`,
 `node:tls`) plus four MIT packages: the two FingerprintJS libraries, `mmdb-lib` and `pg`. Tested on Node 26 with Microsoft Edge 159, Brave 1.101,
-Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 (macOS) and iOS 26.5 Safari (Simulator).
+Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 (macOS), iOS 26.5 Safari (Simulator) and a physical iPhone (iOS 27.3 Safari).
 
 ## Run
 
@@ -24,9 +24,9 @@ node src/server.js            # https://0.0.0.0:8443, demo page at /
 | `TLS_KEY`, `TLS_CERT` | PEM files. With TLS the server reads the ClientHello itself and records JA4; without it, plain HTTP on 8080 |
 | `SEAL_KEY` | base64 32-byte AES key: the browser gets an encrypted `sealedResult` (Fingerprint Pro format) |
 | `WEBHOOK_URL`, `WEBHOOK_SECRET` | POST every event, signed `fpjs-event-signature: v1=<hmac-sha256>` |
-| `TRUST_PROXY=n` | `n` reverse proxies sit in front: the client IP is the `n`-th `X-Forwarded-For` entry from the right, JA4 comes from `x-ja4` |
+| `TRUST_PROXY=n` | `n` reverse proxies sit in front: the client IP is the `n`-th `X-Forwarded-For` entry from the right (1 behind Cloudflare or a cloudflared tunnel) |
 | `FINGERPROXY=1` | behind fingerproxy: JA4 from `X-JA4-Fingerprint`, HTTP/2 fingerprint from `X-HTTP2-Fingerprint` (implies one proxy) |
-| `JA4_HEADER` | with `TRUST_PROXY`, the header the edge puts the client's JA4 in, e.g. `cf-ja4` behind Cloudflare (see Network signals) |
+| `JA4_HEADER` | with `TRUST_PROXY`, the header the edge puts the client's JA4 in; name only one the edge always overwrites (see Network signals). Unset: no JA4 header is read |
 | `GEO_DB` | comma-separated MaxMind-format `.mmdb` files: GeoLite2-ASN + GeoLite2-Country or -City, or the free [DB-IP Lite](https://db-ip.com/db/lite.php) ASN + Country (CC-BY-4.0, credit DB-IP); optionally GeoIP2-Anonymous-IP |
 | `IP_LISTS` | comma-separated `flag=file` pairs of free IP lists (one address or CIDR per line; see Network signals): `tor_exit_node`, `anonymous_vpn`, `hosting_provider`, `public_proxy`, `residential_proxy` join `ipInfo.anonymous`; `relay` sets `ipInfo.relay` |
 | `P0F_SOCKET` | API socket of a p0f 3 daemon on this host (`p0f -i <iface> -s /run/p0f.sock`, as root, Linux only) |
@@ -105,7 +105,17 @@ The 0.95 bar costs returning visitors on a new network: on the Edge test fixture
 changed) scores 0.92 and a private window hiding fonts 0.93, so on another network without the stored ID they get a new
 visitorId; on the same /24 they still match. Live browsers (end-to-end tests, one PC): Edge, Firefox and WebKit each
 re-identified themselves after a timezone/locale/window change (0.88-0.93) and in private windows, and were never merged with
-each other. To measure live traffic, send the signed-in account as `linkedId` and compare it with `visitorId` in the events.
+each other.
+
+Live traffic was not measured (there was none). To measure it, send the signed-in account as `linkedId` and count visitorIds
+per account (missed matches raise it, and so do people's other devices) and accounts per visitorId (wrong merges raise it, and
+so do shared devices). Fingerprint Pro on the same pages with the same `linkedId` gives its two numbers for the same people and
+devices, so the gap between the two is down to identification. On SQLite (on Postgres write `data::jsonb->>'linkedId'`):
+
+```sql
+SELECT AVG(n) FROM (SELECT COUNT(DISTINCT visitor_id) n FROM events WHERE json_extract(data, '$.linkedId') IS NOT NULL GROUP BY json_extract(data, '$.linkedId')) t;
+SELECT AVG(n) FROM (SELECT COUNT(DISTINCT json_extract(data, '$.linkedId')) n FROM events WHERE json_extract(data, '$.linkedId') IS NOT NULL GROUP BY visitor_id) t;
+```
 
 Against the client-only hashes, on the same PC (Edge 159, Brave 1.101, Firefox 159, WebKit; a fresh context each time, so
 no stored ID): FingerprintJS's own hash changed with the timezone and locale in every browser, with the window size in
@@ -121,9 +131,13 @@ or nothing (no score), and by default it sends a sample of runs to its vendor an
   FoxIO's `sigalg-grease` capture). On live Firefox 159 and WebKit ClientHellos it equals fingerproxy 1.2.3's value. On Edge it
   differs: fingerproxy keeps the GREASE sigalg, so its JA4 changes from connection to connection. Matching uses only the part
   a browser keeps across connections (`ja4Stable`: version, SNI flag, cipher count and hash, ALPN), because session resumption
-  adds extensions; that part is the same either way. Behind Cloudflare, its managed transform "Add bot protection headers"
-  sends the JA4 as `cf-ja4`, on the Enterprise plan with Bot Management only (checked in Cloudflare's docs, not tried): run with
-  `TRUST_PROXY=1 JA4_HEADER=cf-ja4` and let only Cloudflare's addresses reach the server, or a client can send its own.
+  adds extensions; that part is the same either way. Cloudflare has the JA4 only on the Enterprise plan with Bot Management
+  (`cf.bot_management.ja4`, sent as `cf-ja4` by the managed transform "Add bot protection headers"; from its docs). Tried
+  through a free quick tunnel: no `cf-ja4` arrives; `X-Forwarded-For` ends with the real client address, which
+  `TRUST_PROXY=1` takes (a forged one stays on the left); a forged `cf-connecting-ip` is refused (error 1000); but forged
+  `cf-ja4`, `x-ja4`, `true-client-ip` and `cf-bot-score` reach the server unchanged. The docs do not say whether the managed
+  transform replaces a `cf-ja4` the client sent: check that before `JA4_HEADER=cf-ja4`, or use a Worker that sets a header of
+  its own from `request.cf.botManagement.ja4` on every request. Either way let only Cloudflare's addresses reach the server.
 - **HTTP/2** (fingerproxy, Akamai format): SETTINGS, WINDOW_UPDATE and pseudo-header order are a signal; PRIORITY is dropped
   because it grows with every stream. Pseudo-header order differs per engine (Edge `m,a,s,p`, Firefox `m,p,a,s`, WebKit `m,s,a,p`).
 - **Header order** is recorded only without a proxy (a Go proxy rewrites it).
@@ -151,7 +165,7 @@ or nothing (no score), and by default it sends a sample of runs to its vendor an
   changed (`os_diff`) and the check is skipped for it, which is the designed outcome for a shared address.
 - **Incognito**: the agent reports `true` when the browser refuses the origin-private file system, as Firefox private windows
   and WebKit private sessions do (verified on Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 in a macOS 26.7 VM
-  and on iOS 26.5 Safari in the iOS Simulator: normal `false`, Private `true` with the same visitor ID). Chromium incognito and Edge InPrivate allow it and show no difference in storage
+  on iOS 26.5 Safari in the iOS Simulator and on a physical iPhone with iOS 27.3: normal `false`, Private `true` with the same visitor ID). Chromium incognito and Edge InPrivate allow it and show no difference in storage
   quota either; what differs is that they block third-party cookies, so a frame from another site gets no storage access.
   With `frame` set, the agent asks that frame (Chromium only, not Brave, which blocks them by default): no access = `true`;
   no answer within a second of `get()` = `null`.
@@ -192,14 +206,15 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
 ## Not covered (compared with Fingerprint Pro)
 
 - No machine-learned matching: weights and thresholds are hand-set, checked on the tests and the offline replay above.
-  Accuracy on live traffic is not measured.
+  Accuracy on live traffic is not measured (see the end of Accuracy for how).
 - Devices of one model look alike: phones of the same screen width (an iPhone 16 Pro and an iPhone 17 Pro are both 402 px
   wide) and iOS version on one network merge when they have no stored ID. Safari, Firefox and Brave randomise or reduce
   several signals; FingerprintJS skips canvas and audio on Safari 17+, and Brave's randomised signals are left out, so
   Safari and Brave visitors are told apart by fewer signals (a Safari Private window had every signal equal to the normal
   window). Brave was tried on Windows only; other Brave versions may randomise more.
-- iOS was tried in the Simulator, which runs on the Mac's hardware, and Android only as Edge's mobile emulation; no physical
-  phone was tried.
+- One physical phone was tried: an iPhone 16 Pro Max with iOS 27.3 Safari, over the Internet through Cloudflare (a new
+  visitor, `stored` on reload, the same visitorId in a Private tab by fuzzy match with score 1). Android only as Edge's mobile
+  emulation.
 - Incognito on Chromium needs `frame.html` on a second registrable domain and cannot be told apart from blocked third-party
   cookies.
 - The free VPN lists catch commercial VPN servers, hosting ranges and Tor exits, not residential proxies or a VPN on a home
