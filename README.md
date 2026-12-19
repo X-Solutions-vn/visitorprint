@@ -6,7 +6,7 @@ FingerprintJS v5 and BotD (both MIT) in the browser, a JA4 TLS fingerprint taken
 TCP-stack OS from a [p0f](https://lcamtuf.coredump.cx/p0f3/) daemon,
 a persistent signed visitor ID, and fuzzy matching on the backend. Node 26 standard library (`node:sqlite`, `node:tls`) plus
 three MIT packages: the two FingerprintJS libraries and `mmdb-lib`. Tested on Node 26 with Microsoft Edge 159, Firefox 159 and
-Playwright WebKit, and by hand on Safari 26.6.2 (macOS).
+Playwright WebKit, and by hand on Safari 26.6.2 (macOS) and iOS 26.5 Safari (Simulator).
 
 ## Run
 
@@ -85,10 +85,12 @@ mismatch, HTTP/2 stack of another browser than the UA claims), `linkedId`, `tag`
   sharing there, the check is skipped (`null`). Checked with p0f 3.09b in WSL: Edge on Windows is seen as Windows (no mismatch),
   a Windows UA sent from Linux is a mismatch, and a Windows SYN from an address that had sent Linux traffic is flagged as a
   change. p0f also flagged a single Linux client as changed (reason `tstamp port`), so expect some `null`. Its API socket
-  does not work on Windows.
+  does not work on Windows. Over the Internet (SYNs captured on a cloud VM, read with `p0f -r`): Windows 11 came out as
+  Windows, Android 11 and Linux as Linux, each correct. But all three sat behind one home NAT, so p0f flagged the address as
+  changed (`os_diff`) and the check is skipped for it, which is the designed outcome for a shared address.
 - **Incognito**: the agent reports `true` when the browser refuses the origin-private file system, as Firefox private windows
-  and WebKit private sessions do (verified on Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 in a macOS 26.7 VM:
-  normal window `false`, Private window `true` with the same visitor ID). Chromium incognito and Edge InPrivate allow it and show no difference in storage
+  and WebKit private sessions do (verified on Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 in a macOS 26.7 VM
+  and on iOS 26.5 Safari in the iOS Simulator: normal `false`, Private `true` with the same visitor ID). Chromium incognito and Edge InPrivate allow it and show no difference in storage
   quota either; what differs is that they block third-party cookies, so a frame from another site gets no storage access.
   With `frame` set, the agent asks that frame (Chromium only, not Brave, which blocks them by default): no access = `true`;
   no answer within a second of `get()` = `null`.
@@ -117,7 +119,10 @@ merged; browsers that are not installed are skipped. `test/p0f.e2e.test.js` asks
   with each other. A visitor whose signals differ by more than 15% from each of their last 3 visits gets a new ID.
   Identical devices (same iPhone model and iOS) look alike; Safari, Firefox and Brave
   randomise or reduce several signals. FingerprintJS skips canvas and audio on Safari 17+, so Safari visitors are told apart
-  by fewer signals (a Safari Private window had every signal equal to the normal window). Safari on iPhone was not tried. Incognito on Chromium needs a second domain and cannot be told apart from blocked
+  by fewer signals (a Safari Private window had every signal equal to the normal window). In the iOS Simulator, which runs on
+  the Mac's hardware, an iPhone 17 Pro and an iPhone 17e had all 37 signals equal and got one visitor ID; FingerprintJS also
+  leaves out screen size on Safari 17+. Expect iPhones of one model on one network to merge when they have no stored ID.
+  A physical iPhone was not tried. Incognito on Chromium needs a second domain and cannot be told apart from blocked
   third-party cookies. The VPN-range check needs the paid GeoIP2 Anonymous-IP database; only its test file was tried.
 - Single-node SQLite store (the source design suggests Postgres; the queries are plain SQL with window functions), no rate
   limiting, no data-retention job.
