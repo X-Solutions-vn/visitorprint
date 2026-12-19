@@ -55,7 +55,23 @@ export function checkTampering(input = {}) {
   return { result: reasons.length > 0, reasons };
 }
 
-export function identify({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30 }) {
+// Calls for one IP prefix run one after another: two first visits of a browser arriving together (two tabs, a page calling
+// get() twice) must not both look up before either saves, which an awaited store (Postgres) would allow. With SQLite calls
+// never overlap anyway.
+// ponytail: per process; with several server processes on one database, such visits landing on different processes can
+// still get two visitorIds (the next visit matches one). Hold a Postgres advisory lock per prefix if that matters.
+const queues = new Map();
+export function identify(options) {
+  const key = ipPrefix(options.ip);
+  const run = (queues.get(key) ?? Promise.resolve()).then(() => identifyNow(options));
+  const tail = run.catch(() => {});
+  queues.set(key, tail);
+  tail.then(() => { if (queues.get(key) === tail) queues.delete(key); });
+  return run;
+}
+
+// The store may be synchronous (SQLite) or return promises (Postgres); every call is awaited.
+async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30 }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
   const signals = signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
   const prefix = ipPrefix(ip);
@@ -63,7 +79,7 @@ export function identify({ store, body, ip = null, userAgent = null, ja4 = null,
   let visitorId = null, method, score;
   for (const token of tokens) {
     const id = verifyToken(token, tokenSecret);
-    if (id && store.visitorExists(id)) {
+    if (id && await store.visitorExists(id)) {
       visitorId = id;
       method = 'stored';
       score = 1;
@@ -76,8 +92,12 @@ export function identify({ store, body, ip = null, userAgent = null, ja4 = null,
       // Visitors from the same /24 (/64) match at `threshold`. Visitors sharing only the ASN or the JA4 are far more
       // numerous, so they must look almost identical (see bench/fpstalker.mjs). The best score that passes its bar wins.
       const since = now - candidateDays * 86400000;
-      const near = bestMatch(signals, store.candidates({ ipPrefix: prefix, ja4: null, since, perVisitor: 3 }), threshold);
-      const wide = bestMatch(signals, store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3 }), Math.max(threshold, wideThreshold));
+      const [nearCandidates, wideCandidates] = await Promise.all([
+        store.candidates({ ipPrefix: prefix, ja4: null, since, perVisitor: 3 }),
+        store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3 }),
+      ]);
+      const near = bestMatch(signals, nearCandidates, threshold);
+      const wide = bestMatch(signals, wideCandidates, Math.max(threshold, wideThreshold));
       m = (wide.visitorId || !near.visitorId) && wide.score > near.score ? wide : near;
     }
     if (m.visitorId) {
@@ -119,6 +139,6 @@ export function identify({ store, body, ip = null, userAgent = null, ja4 = null,
     tampering: checkTampering({ components: body.components, botd: body.botd, userAgent, ja4, http2, bot }),
     signals,
   };
-  store.saveEvent(event);
+  await store.saveEvent(event);
   return { event, visitorToken: signToken(visitorId, tokenSecret) };
 }

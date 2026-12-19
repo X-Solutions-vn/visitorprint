@@ -171,21 +171,21 @@ test('store: same-ASN visitors are candidates, ranked after same /24', () => {
   store.close();
 });
 
-test('identify: a visitor moving to another /24 of the same ASN is matched; event carries network data', () => {
+test('identify: a visitor moving to another /24 of the same ASN is matched; event carries network data', async () => {
   const store = openStore(':memory:');
   const run = (ip, body = fixture) => identify({ store, body, ip, userAgent: UA, ja4: null, ipInfo: geo(ip), tokenSecret: 's', now });
-  const a = run('1.128.0.1');
+  const a = await run('1.128.0.1');
   assert.deepEqual(a.event.ipInfo, { asn: 1221, asnOrg: 'Telstra Pty Ltd', country: null, anonymous: [], relay: null });
   assert.deepEqual(a.event.vpn, { result: false, methods: { timezoneMismatch: null, publicVPN: false, relay: null, osMismatch: null } }, 'no country: clock not checked');
   assert.equal(a.event.incognito, null);
-  const moved = run('1.140.0.1');
+  const moved = await run('1.140.0.1');
   assert.equal(moved.event.method, 'fuzzy');
   assert.equal(moved.event.visitorId, a.event.visitorId);
-  assert.equal(run('12.81.92.1').event.method, 'new', 'other ASN, other /24, no JA4: not a candidate');
-  const vpn = run('81.2.69.142', { ...fixture, incognito: true });
+  assert.equal((await run('12.81.92.1')).event.method, 'new', 'other ASN, other /24, no JA4: not a candidate');
+  const vpn = await run('81.2.69.142', { ...fixture, incognito: true });
   assert.deepEqual(vpn.event.vpn, { result: true, methods: { timezoneMismatch: true, publicVPN: true, relay: null, osMismatch: null } }, 'GB exit IP, Asia/Saigon clock');
   assert.equal(vpn.event.incognito, true);
-  assert.equal(run('1.128.0.1', { ...fixture, incognito: 'yes' }).event.incognito, null);
+  assert.equal((await run('1.128.0.1', { ...fixture, incognito: 'yes' })).event.incognito, null);
   store.close();
 });
 

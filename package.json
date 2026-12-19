@@ -11,7 +11,8 @@
   "dependencies": {
     "@fingerprintjs/botd": "2.0.0",
     "@fingerprintjs/fingerprintjs": "5.3.0",
-    "mmdb-lib": "3.0.5"
+    "mmdb-lib": "3.0.5",
+    "pg": "8.23.1"
   },
   "devDependencies": {
     "playwright-core": "1.65.2"

@@ -4,8 +4,8 @@ Self-hosted visitor identification in the style of Fingerprint Pro, built from o
 FingerprintJS v5 and BotD (both MIT) in the browser, a JA4 TLS fingerprint taken from the raw ClientHello on the server
 (or HTTP/2 + JA4 from [fingerproxy](https://github.com/wi1dcard/fingerproxy)), ASN data from MaxMind-format databases, VPN / Tor /
 hosting / iCloud Private Relay ranges from free IP lists, the TCP-stack OS from a [p0f](https://lcamtuf.coredump.cx/p0f3/) daemon,
-a persistent signed visitor ID, and fuzzy matching on the backend. Node 26 standard library (`node:sqlite`, `node:tls`) plus
-three MIT packages: the two FingerprintJS libraries and `mmdb-lib`. Tested on Node 26 with Microsoft Edge 159, Firefox 159 and
+a persistent signed visitor ID, and fuzzy matching on the backend in SQLite or Postgres. Node 26 standard library (`node:sqlite`,
+`node:tls`) plus four MIT packages: the two FingerprintJS libraries, `mmdb-lib` and `pg`. Tested on Node 26 with Microsoft Edge 159, Firefox 159 and
 Playwright WebKit, and by hand on Safari 26.6.2 (macOS) and iOS 26.5 Safari (Simulator).
 
 ## Run
@@ -29,7 +29,8 @@ node src/server.js            # https://0.0.0.0:8443, demo page at /
 | `GEO_DB` | comma-separated MaxMind-format `.mmdb` files: GeoLite2-ASN + GeoLite2-Country or -City, or the free [DB-IP Lite](https://db-ip.com/db/lite.php) ASN + Country (CC-BY-4.0, credit DB-IP); optionally GeoIP2-Anonymous-IP |
 | `IP_LISTS` | comma-separated `flag=file` pairs of free IP lists (one address or CIDR per line; see Network signals): `tor_exit_node`, `anonymous_vpn`, `hosting_provider`, `public_proxy`, `residential_proxy` join `ipInfo.anonymous`; `relay` sets `ipInfo.relay` |
 | `P0F_SOCKET` | API socket of a p0f 3 daemon on this host (`p0f -i <iface> -s /run/p0f.sock`, as root, Linux only) |
-| `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db`, 8443/8080, `0.0.0.0` |
+| `DATABASE_URL` | `postgres://user:password@host:5432/db`: keep events in Postgres (the table is created on start), so several server processes can share them. Without it, SQLite |
+| `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db` (SQLite, one process), 8443/8080, `0.0.0.0` |
 
 ## Use
 
@@ -161,10 +162,15 @@ only in screen width (two models, two visitor IDs). It is skipped when Edge is n
 (on-disk profile and private session), that each private window keeps its browser's visitor ID and that engines are never
 merged; browsers that are not installed are skipped. `test/p0f.e2e.test.js` asks a real p0f (`P0F_SOCKET`, Linux; passes in
 WSL with p0f 3.09b started as root with `p0f -i any -s /run/p0f.sock`, run by a Linux build of Node).
+`test/pg.test.js` needs a Postgres server (`TEST_DATABASE_URL=postgres://...`; passes on PostgreSQL 18.7) and works in a
+throw-away schema: the Postgres store returns the same candidates, visits and events as SQLite for 200 events and 320 candidate
+queries, four processes starting together create the table once (without the advisory lock 45 of 60 such starts failed), and
+two servers on one database recognise each other's visitor. Two simultaneous first visits from one address, 30 times over
+HTTP: without the per-prefix queue Postgres gave 29 of the 30 pairs two visitorIds, with it none (SQLite: none either way).
 `test/bench.test.js` checks the benchmark's dump parser and replay on made-up rows. The benchmark itself needs the data:
 download `extension1.txt.tar.gz` and `extension2.txt.tar.gz` from the FP-Stalker repository (AGPL-3.0; the data is not copied
 here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.85] [--wide 0.95]`
-(about 2.5 minutes).
+(2.5 to 3.5 minutes on one PC).
 
 ## Not covered (compared with Fingerprint Pro)
 
@@ -180,8 +186,9 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   cookies.
 - The free VPN lists catch commercial VPN servers, hosting ranges and Tor exits, not residential proxies or a VPN on a home
   line. The paid GeoIP2 Anonymous-IP database was tried only with MaxMind's test file.
-- Single-node SQLite store (the source design suggests Postgres; the queries are plain SQL with window functions), no rate
-  limiting, no data-retention job.
+- No rate limiting and no data-retention job. Within a process, requests from one /24 are identified one at a time, so two
+  first visits of a browser arriving together (two tabs) get one visitorId; with several processes on one Postgres database,
+  two such visits handled by different processes can still get two (the next visit matches one of them).
 
 ## Legal
 

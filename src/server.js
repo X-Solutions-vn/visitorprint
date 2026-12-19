@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
-import { openStore } from './store.js';
+import { openStore, openPgStore } from './store.js';
 import { identify } from './identify.js';
 import { ja4 as getJa4 } from './ja4.js';
 import { seal, signWebhook } from './seal.js';
@@ -60,7 +60,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         if (cookie) { try { cookieToken = decodeURIComponent(cookie.slice(cookieName.length + 1)); } catch {} }
         const tcp = p0f ? await p0f(ip) : null;
         let result;
-        try { result = identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret }); }
+        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret }); }
         catch (error) { if (error instanceof TypeError) { json(400, { error: 'invalid_body' }); return; } throw error; }
         const response = { requestId: result.event.requestId, visitorId: result.event.visitorId, visitorFound: result.event.visitorFound, confidence: result.event.confidence, token: result.visitorToken };
         if (sealKey) response.sealedResult = seal(result.event, sealKey);
@@ -82,7 +82,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         const expected = Buffer.from(apiKey);
         if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) { json(403, { error: 'forbidden' }); return; }
         if (matchEvent) {
-          const event = store.getEvent(decodeURIComponent(matchEvent[1]));
+          const event = await store.getEvent(decodeURIComponent(matchEvent[1]));
           if (!event) json(404, { error: 'not_found' }); else json(200, event);
           return;
         }
@@ -90,7 +90,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         const rawLimit = new URL(req.url, 'http://x').searchParams.get('limit');
         const parsed = rawLimit === null ? 50 : parseInt(rawLimit, 10);
         const limit = Number.isNaN(parsed) ? 50 : Math.max(1, Math.min(500, parsed));
-        json(200, { visitorId, visits: store.visits(visitorId, { limit }) });
+        json(200, { visitorId, visits: await store.visits(visitorId, { limit }) });
         return;
       }
       const staticFiles = { '/': [join(root, 'public', 'index.html'), 'text/html; charset=utf-8'], '/agent.js': [join(root, 'public', 'agent.js'), 'text/javascript; charset=utf-8'], '/frame.html': [join(root, 'public', 'frame.html'), 'text/html; charset=utf-8'] };
@@ -181,7 +181,7 @@ if (import.meta.main) {
     console.error('TOKEN_SECRET and API_KEY are required');
     process.exit(1);
   }
-  const store = openStore(process.env.DB_FILE ?? 'visitorprint.db');
+  const store = process.env.DATABASE_URL ? await openPgStore(process.env.DATABASE_URL) : openStore(process.env.DB_FILE ?? 'visitorprint.db');
   // IP_LISTS=tor_exit_node=tor.txt,anonymous_vpn=vpn.txt,hosting_provider=datacenter.txt,relay=relay.csv
   const lists = Object.fromEntries((process.env.IP_LISTS ?? '').split(',').filter(Boolean).map(pair => pair.split(/=(.*)/s, 2)));
   const geo = process.env.GEO_DB || process.env.IP_LISTS ? openGeo(process.env.GEO_DB?.split(',') ?? [], lists) : null;

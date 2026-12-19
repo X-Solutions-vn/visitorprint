@@ -57,7 +57,7 @@ function components(r) {
   return Object.fromEntries(Object.entries(values).filter(([, value]) => value != null).map(([name, value]) => [name, { value }]));
 }
 
-export function replay(rows, { every = 3, threshold = 0.85, wide = 0.95, ja4 = 'family' } = {}) {
+export async function replay(rows, { every = 3, threshold = 0.85, wide = 0.95, ja4 = 'family' } = {}) {
   const visits = [], ips = new Map();
   for (const r of rows) {
     if (!ips.has(r.addressHttp)) ips.set(r.addressHttp, `10.${(ips.size >> 8) & 255}.${ips.size & 255}.1`);
@@ -70,7 +70,7 @@ export function replay(rows, { every = 3, threshold = 0.85, wide = 0.95, ja4 = '
   const n = { visits: visits.length, linkable: 0, right: 0, wrong: 0, missed: 0, first: 0, merged: 0, exactSame: 0, exactMerged: 0 };
   for (const { t, r } of visits) {
     const body = { components: components(r) };
-    const { event } = identify({ store, body, ip: ips.get(r.addressHttp), userAgent: r.userAgentHttp, headerOrder: r.orderHttp,
+    const { event } = await identify({ store, body, ip: ips.get(r.addressHttp), userAgent: r.userAgentHttp, headerOrder: r.orderHttp,
       ja4: ja4 === 'family' ? family(r.userAgentHttp) : null, tokenSecret: 'bench', now: t, threshold, wideThreshold: wide });
     if (event.method === 'new') owner.set(event.visitorId, r.id);
     const right = owner.get(event.visitorId) === r.id;
@@ -105,7 +105,7 @@ if (import.meta.main) {
     'fontsFlash', 'fontsFlashHashed', 'pluginsJSHashed', 'platformJS', 'timezoneJS', 'resolutionJS', 'languageHttp', 'localJS', 'sessionJS', 'cookiesJS', 'dntJS', 'adBlock'];
   const rows = [];
   for (const file of files) for (const row of parseDump(readFileSync(file, 'utf8'))) rows.push(Object.fromEntries(keep.map(k => [k, row[k]])));
-  const s = replay(rows, { every: Number(o.every), threshold: Number(o.threshold), wide: Number(o.wide), ja4: o.ja4 });
+  const s = await replay(rows, { every: Number(o.every), threshold: Number(o.threshold), wide: Number(o.wide), ja4: o.ja4 });
   const pct = (a, b) => (100 * a / b).toFixed(1) + '%';
   console.log(`${s.visits} visits of ${s.browsers} browsers (every ${o.every} days, threshold ${o.threshold}, other networks ${o.wide}, ja4 ${o.ja4}), storage wiped every visit`);
   console.log(`back within 30 days: ${s.linkable}; same visitorId ${pct(s.right, s.linkable)}, another browser's ${pct(s.wrong, s.linkable)}, new ${pct(s.missed, s.linkable)}` +

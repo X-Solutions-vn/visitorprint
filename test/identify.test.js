@@ -41,82 +41,97 @@ test('BotD detection and tampering', () => {
   assert.deepEqual(checkTampering({ components: { platform: { value: 'Win32' } }, botd: {}, userAgent: 'Android Linux', ja4: null, bot: notDetected }).reasons, []);
 });
 
-test('fuzzy match compares the last 3 visits of a candidate, not only the latest', () => {
+test('fuzzy match compares the last 3 visits of a candidate, not only the latest', async () => {
   const store = openStore(':memory:');
   try {
-    const visit = (change, t) => {
+    const visit = async (change, t) => {
       const body = structuredClone(fixture);
       change(body.components);
-      return identify({ store, body, ip: '203.0.113.7', userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now: now + t }).event;
+      return (await identify({ store, body, ip: '203.0.113.7', userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now: now + t })).event;
     };
-    const first = visit(() => {}, 0);
-    const travelled = visit(c => { c.timezone.value = 'Asia/Tokyo'; c.languages.value = [['ja-JP']]; c.dateTimeLocale.value = 'ja-JP'; }, 1);
+    const first = await visit(() => {}, 0);
+    const travelled = await visit(c => { c.timezone.value = 'Asia/Tokyo'; c.languages.value = [['ja-JP']]; c.dateTimeLocale.value = 'ja-JP'; }, 1);
     assert.equal(travelled.visitorId, first.visitorId);
     // Back home in a private window that hides fonts: 0.84 against the latest (Tokyo) visit, 0.92 against the first one.
-    const privateWindow = visit(c => { c.fonts.value = []; }, 2);
+    const privateWindow = await visit(c => { c.fonts.value = []; }, 2);
     assert.equal(privateWindow.method, 'fuzzy');
     assert.equal(privateWindow.visitorId, first.visitorId);
   } finally { store.close(); }
 });
 
-test('a candidate from the same /24 needs 0.85, one sharing only the ASN or JA4 needs 0.95', () => {
+test('a candidate from the same /24 needs 0.85, one sharing only the ASN or JA4 needs 0.95', async () => {
   const store = openStore(':memory:');
   try {
-    const visit = (ip, change = () => {}) => {
+    const visit = async (ip, change = () => {}) => {
       const body = structuredClone(fixture);
       change(body.components);
-      return identify({ store, body, ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now }).event;
+      return (await identify({ store, body, ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now })).event;
     };
-    const home = visit('203.0.113.7');
-    const away = visit('198.51.100.7', c => { c.fonts.value = []; }); // private window hiding fonts: about 0.93
+    const home = await visit('203.0.113.7');
+    const away = await visit('198.51.100.7', c => { c.fonts.value = []; }); // private window hiding fonts: about 0.93
     assert.equal(away.method, 'new');
     assert.notEqual(away.visitorId, home.visitorId);
     const travelled = c => { c.timezone.value = 'Asia/Tokyo'; c.languages.value = [['ja-JP']]; c.dateTimeLocale.value = 'ja-JP'; }; // about 0.92
-    assert.equal(visit('203.0.113.8', travelled).visitorId, home.visitorId);
+    assert.equal((await visit('203.0.113.8', travelled)).visitorId, home.visitorId);
     // The best score that passes its bar wins: an identical visitor sharing the JA4 beats the 0.93 one on this /24.
-    assert.equal(visit('198.51.100.8').visitorId, home.visitorId);
+    assert.equal((await visit('198.51.100.8')).visitorId, home.visitorId);
   } finally { store.close(); }
 });
 
-test('identify stores, reuses, matches and validates visitors', () => {
+test('simultaneous first visits of one browser get one visitorId, also with a store that answers later', async () => {
+  const lite = openStore(':memory:');
+  // Like Postgres: every call waits for the event loop before answering.
+  const later = Object.fromEntries(Object.entries(lite).map(([name, fn]) => [name, async (...args) => { await new Promise(setImmediate); return fn(...args); }]));
+  try {
+    const visit = ip => identify({ store: later, body: structuredClone(fixture), ip, userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now });
+    const [a, b, other] = await Promise.all([visit('203.0.113.7'), visit('203.0.113.9'), visit('198.51.100.7')]);
+    assert.deepEqual([a.event.method, b.event.method], ['new', 'fuzzy']);
+    assert.equal(b.event.visitorId, a.event.visitorId);
+    assert.equal(other.event.method, 'new', 'another network: not a candidate');
+    await assert.rejects(identify({ store: later, body: null, ip: '203.0.113.7', tokenSecret: secret }), TypeError);
+    assert.equal((await visit('203.0.113.7')).event.method, 'fuzzy', 'a failed call does not block its prefix');
+  } finally { lite.close(); }
+});
+
+test('identify stores, reuses, matches and validates visitors', async () => {
   const store = openStore(':memory:');
   try {
     const firstBody = structuredClone(fixture);
-    const first = identify({ store, body: firstBody, ip: '203.0.113.7', userAgent: 'Mozilla/5.0 Edge', ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', tokenSecret: secret, now });
+    const first = await identify({ store, body: firstBody, ip: '203.0.113.7', userAgent: 'Mozilla/5.0 Edge', ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', tokenSecret: secret, now });
     assert.equal(first.event.method, 'new');
     assert.match(first.event.visitorId, /^[0-9a-f]{20}$/);
     assert.match(first.event.requestId, /^1700000000000\.[A-Za-z0-9_-]{8}$/);
     assert.deepEqual(first.event.confidence, { score: 1 });
     assert.deepEqual(store.getEvent(first.event.requestId), first.event);
-    const stored = identify({ store, body: { components: {}, stored: [first.visitorToken] }, ip: '198.51.100.2', tokenSecret: secret, now: now + 1 });
+    const stored = await identify({ store, body: { components: {}, stored: [first.visitorToken] }, ip: '198.51.100.2', tokenSecret: secret, now: now + 1 });
     assert.equal(stored.event.method, 'stored');
     assert.equal(stored.event.visitorId, first.event.visitorId);
     const body = structuredClone(fixture);
     body.components.timezone.value = 'Europe/Paris';
     body.components.languages.value = [['fr-FR']];
-    const fuzzy = identify({ store, body, ip: '203.0.113.8', userAgent: 'Mozilla/5.0 Edge', ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', tokenSecret: secret, now: now + 2 });
+    const fuzzy = await identify({ store, body, ip: '203.0.113.8', userAgent: 'Mozilla/5.0 Edge', ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', tokenSecret: secret, now: now + 2 });
     assert.equal(fuzzy.event.method, 'fuzzy');
     assert.equal(fuzzy.event.visitorId, first.event.visitorId);
     assert.ok(fuzzy.event.confidence.score >= 0.85 && fuzzy.event.confidence.score < 1);
-    for (const body of [null, [], {}, { components: [] }]) assert.throws(() => identify({ store, body, tokenSecret: secret }), { name: 'TypeError', message: 'invalid body' });
-    const minimal = identify({ store, body: { components: { timezone: { value: 'UTC' } }, tag: { a: 1 } }, tokenSecret: secret, now: now + 3 });
+    for (const body of [null, [], {}, { components: [] }]) await assert.rejects(identify({ store, body, tokenSecret: secret }), { name: 'TypeError', message: 'invalid body' });
+    const minimal = await identify({ store, body: { components: { timezone: { value: 'UTC' } }, tag: { a: 1 } }, tokenSecret: secret, now: now + 3 });
     assert.equal(minimal.event.method, 'new');
     assert.equal(minimal.event.bot.result, 'unknown');
     assert.deepEqual(minimal.event.tampering, { result: true, reasons: ['botd_missing'] });
     assert.deepEqual(minimal.event.tag, { a: 1 });
     assert.ok(Object.keys(minimal.event.signals).length < MIN_SIGNALS);
-    const low1 = identify({ store, body: { components: {} }, tokenSecret: secret, now: now + 4 });
-    const low2 = identify({ store, body: { components: {} }, tokenSecret: secret, now: now + 5 });
+    const low1 = await identify({ store, body: { components: {} }, tokenSecret: secret, now: now + 4 });
+    const low2 = await identify({ store, body: { components: {} }, tokenSecret: secret, now: now + 5 });
     assert.equal(low1.event.method, 'new');
     assert.notEqual(low1.event.visitorId, low2.event.visitorId);
-    const bounds = identify({ store, body: { components: {}, url: 'u'.repeat(3000), linkedId: 'l'.repeat(300), tag: [] }, tokenSecret: secret, now: now + 6 });
+    const bounds = await identify({ store, body: { components: {}, url: 'u'.repeat(3000), linkedId: 'l'.repeat(300), tag: [] }, tokenSecret: secret, now: now + 6 });
     assert.equal(bounds.event.url.length, 2048);
     assert.equal(bounds.event.linkedId.length, 256);
     assert.equal(bounds.event.tag, null);
     assert.equal(bounds.event.ip, null);
     assert.equal(bounds.event.ja4, null);
     assert.equal(bounds.event.userAgent, null);
-    const unknown = identify({ store, body: { components: {}, stored: ['forged', signToken('missing', secret)] }, tokenSecret: secret, now: now + 7 });
+    const unknown = await identify({ store, body: { components: {}, stored: ['forged', signToken('missing', secret)] }, tokenSecret: secret, now: now + 7 });
     assert.equal(unknown.event.method, 'new');
   } finally { store.close(); }
 });
