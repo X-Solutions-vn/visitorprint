@@ -142,6 +142,8 @@ or nothing (no score), and by default it sends a sample of runs to its vendor an
   `cf-ja4`, `x-ja4`, `true-client-ip` and `cf-bot-score` reach the server unchanged. The docs do not say whether the managed
   transform replaces a `cf-ja4` the client sent: check that before `JA4_HEADER=cf-ja4`, or use a Worker that sets a header of
   its own from `request.cf.botManagement.ja4` on every request. Either way let only Cloudflare's addresses reach the server.
+  Without Enterprise the JA4 needs the TLS handshake to reach this server: a DNS-only record with `TLS_KEY`/`TLS_CERT`, or
+  fingerproxy in front (both covered by the end-to-end tests).
 - **HTTP/2** (fingerproxy, Akamai format): SETTINGS, WINDOW_UPDATE and pseudo-header order are a signal; PRIORITY is dropped
   because it grows with every stream. Pseudo-header order differs per engine (Edge `m,a,s,p`, Firefox `m,p,a,s`, WebKit `m,s,a,p`).
 - **Header order** is recorded only without a proxy (a Go proxy rewrites it).
