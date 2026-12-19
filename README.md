@@ -6,7 +6,8 @@ FingerprintJS v5 and BotD (both MIT) in the browser, a JA4 TLS fingerprint taken
 hosting / iCloud Private Relay ranges from free IP lists, the TCP-stack OS from a [p0f](https://lcamtuf.coredump.cx/p0f3/) daemon,
 a persistent signed visitor ID, and fuzzy matching on the backend in SQLite or Postgres. Node 26 standard library (`node:sqlite`,
 `node:tls`) plus four MIT packages: the two FingerprintJS libraries, `mmdb-lib` and `pg`. Tested on Node 26 with Microsoft Edge 159, Brave 1.101,
-Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 (macOS), iOS 26.5 Safari (Simulator) and a physical iPhone (iOS 27.3 Safari).
+Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 (macOS), iOS 26.5 Safari (Simulator), a physical iPhone (iOS 27.3 Safari)
+and an Android phone (Android 11: Chrome 159 and Mi Browser).
 
 ## Run
 
@@ -164,17 +165,21 @@ or nothing (no score), and by default it sends a sample of runs to its vendor an
   Windows, Android 11 and Linux as Linux, each correct. But all three sat behind one home NAT, so p0f flagged the address as
   changed (`os_diff`) and the check is skipped for it, which is the designed outcome for a shared address.
 - **Incognito**: the agent reports `true` when the browser refuses the origin-private file system, as Firefox private windows
-  and WebKit private sessions do (verified on Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 in a macOS 26.7 VM
-  on iOS 26.5 Safari in the iOS Simulator and on a physical iPhone with iOS 27.3: normal `false`, Private `true` with the same visitor ID). Chromium incognito and Edge InPrivate allow it and show no difference in storage
-  quota either; what differs is that they block third-party cookies, so a frame from another site gets no storage access.
+  and WebKit private sessions do (verified on Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 in a macOS 26.7
+  VM, on iOS 26.5 Safari in the iOS Simulator and on a physical iPhone with iOS 27.3: normal `false`, Private `true` with the
+  same visitor ID). Chromium incognito and Edge InPrivate allow it and show no difference in storage quota either; what
+  differs is that they block third-party cookies, so a frame from another site gets no storage access.
   With `frame` set, the agent asks that frame (Chromium only, not Brave, which blocks them by default): no access = `true`;
   no answer within a second of `get()` = `null`.
   A user who blocks third-party cookies in a normal window also gets `true`. Without `frame`, Chromium browsers get `null`.
   Measured on Edge 159 InPrivate (end-to-end test) and Chromium 147 incognito, and over the Internet: the server behind one
   Cloudflare quick tunnel (`*.trycloudflare.com`) with `frame.html` from a second one, Edge normal `false`, InPrivate `true`,
-  same visitor ID. `frame.html` is a static file, so any free static host on another registrable domain works for it (a
-  name under a [Public Suffix List](https://publicsuffix.org/) entry such as `github.io` or `pages.dev` counts as its own
-  site). Firefox private windows still grant the frame access and WebKit never does, so neither is asked.
+  same visitor ID, and the same on a Redmi Note 8 Pro (Android 11, Chrome 159) with an Incognito tab. The phone's first visit
+  got `null`: the frame came from a host the phone had not loaded before, and in a timed probe the first two loads from a new
+  tunnel name took over 8 s and 2.1 s, the third 0.5 s (0.6 s from a host it had loaded before). `frame.html` is a static
+  file, so any free static host on another registrable domain works for it (a name under a
+  [Public Suffix List](https://publicsuffix.org/) entry such as `github.io` or `pages.dev` counts as its own site). Firefox
+  private windows still grant the frame access and WebKit never does, so neither is asked.
 
 ## Tests
 
@@ -212,9 +217,11 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   several signals; FingerprintJS skips canvas and audio on Safari 17+, and Brave's randomised signals are left out, so
   Safari and Brave visitors are told apart by fewer signals (a Safari Private window had every signal equal to the normal
   window). Brave was tried on Windows only; other Brave versions may randomise more.
-- One physical phone was tried: an iPhone 16 Pro Max with iOS 27.3 Safari, over the Internet through Cloudflare (a new
-  visitor, `stored` on reload, the same visitorId in a Private tab by fuzzy match with score 1). Android only as Edge's mobile
-  emulation.
+- Two physical phones were tried, over the Internet through Cloudflare: an iPhone 16 Pro Max with iOS 27.3 Safari (a new
+  visitor, `stored` on reload, the same visitorId in a Private tab by fuzzy match with score 1) and a Redmi Note 8 Pro with
+  Android 11 (Chrome 159: a new visitor, the same visitorId by fuzzy match with score 1 on another site with no stored ID,
+  `stored` back on the first site, the same visitorId in an Incognito tab; Mi Browser on the same phone got its own
+  visitorId). With one phone of each model, two phones of one model were not compared.
 - Incognito on Chromium needs `frame.html` on a second registrable domain and cannot be told apart from blocked third-party
   cookies.
 - The free VPN lists catch commercial VPN servers, hosting ranges and Tor exits, not residential proxies or a VPN on a home
