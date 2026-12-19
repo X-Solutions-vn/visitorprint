@@ -2,7 +2,7 @@
 // fingerproxy headers, the p0f API and the incognito flag.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -24,12 +24,44 @@ const EDGE_H2_LATER = '1:65536;2:0;4:6291456;6:262144|15663105|1:1:0:256,3:1:0:2
 const FIREFOX_H2 = '1:65536;2:0;4:131072;5:16384|12517377|3:0:0:42,5:0:0:22,7:0:0:42|m,p,a,s';
 
 test('openGeo merges ASN, country and anonymous-IP records', () => {
-  assert.deepEqual(geo('1.128.0.1'), { asn: 1221, asnOrg: 'Telstra Pty Ltd', country: null, anonymous: [] });
-  assert.deepEqual(geo('89.160.20.115'), { asn: 29518, asnOrg: 'Bredband2 AB', country: 'SE', anonymous: [] });
-  assert.deepEqual(geo('81.2.69.142'), { asn: null, asnOrg: null, country: 'GB', anonymous: ['anonymous_vpn', 'hosting_provider', 'public_proxy', 'residential_proxy', 'tor_exit_node'] });
+  assert.deepEqual(geo('1.128.0.1'), { asn: 1221, asnOrg: 'Telstra Pty Ltd', country: null, anonymous: [], relay: null });
+  assert.deepEqual(geo('89.160.20.115'), { asn: 29518, asnOrg: 'Bredband2 AB', country: 'SE', anonymous: [], relay: null });
+  assert.deepEqual(geo('81.2.69.142'), { asn: null, asnOrg: null, country: 'GB', anonymous: ['anonymous_vpn', 'hosting_provider', 'public_proxy', 'residential_proxy', 'tor_exit_node'], relay: null });
   assert.deepEqual(geo('::ffff:1.2.0.1').anonymous, ['anonymous_vpn']);
   for (const ip of ['127.0.0.1', '10.0.0.1', 'junk', '', null, undefined, 42]) assert.equal(geo(ip), null, String(ip));
   assert.equal(openGeo([fx('GeoLite2-ASN-Test.mmdb')])('1.128.0.1').anonymous, null, 'no Anonymous-IP database: unknown, not "clean"');
+});
+
+test('openGeo with free IP lists: Tor exits, VPN and hosting ranges, iCloud Private Relay', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'visitorprint-lists-'));
+  const file = (name, text) => { const path = join(dir, name); writeFileSync(path, text); return path; };
+  try {
+    const lists = {
+      tor_exit_node: file('tor.txt', '185.220.101.1\n2001:db8:dead::1\n'),
+      anonymous_vpn: file('vpn.txt', '# VPN ranges\n172.224.0.0/16\n198.51.100.0/24\n1.2.3.0/\n10.0.0.0/33\nnot an address\n'),
+      hosting_provider: file('datacenter.txt', '8.8.8.0/24\r\n'),
+      relay: file('relay.csv', '172.224.226.0/27,GB,GB-EN,London,\n2a02:26f7:b3c0:4000::/64,GB,GB-EN,London,\n'),
+    };
+    const listed = openGeo([], lists);
+    const none = { asn: null, asnOrg: null, country: null, anonymous: [], relay: false };
+    assert.deepEqual(listed('185.220.101.1'), { ...none, anonymous: ['tor_exit_node'] });
+    assert.deepEqual(listed('2001:db8:dead::1').anonymous, ['tor_exit_node']);
+    assert.deepEqual(listed('198.51.100.9').anonymous, ['anonymous_vpn']);
+    assert.deepEqual(listed('::ffff:8.8.8.8').anonymous, ['hosting_provider'], 'IPv4-mapped address, CRLF list');
+    const relay = listed('172.224.226.1');
+    assert.deepEqual(relay, { ...none, anonymous: ['anonymous_vpn'], relay: true }, 'free VPN lists include relay ranges');
+    assert.equal(listed('2a02:26f7:b3c0:4000::1').relay, true);
+    assert.deepEqual(listed('1.2.3.4'), none, "'1.2.3.0/' is skipped, not read as /0");
+    assert.deepEqual(listed('10.1.1.1'), none, '/33 is skipped');
+    for (const ip of ['junk', '', '1.2.3', null, 42]) assert.equal(listed(ip), null, String(ip));
+    assert.deepEqual(detectVpn(relay, 'Europe/London', now), { result: true, methods: { timezoneMismatch: null, publicVPN: false, relay: true, osMismatch: null } }, 'a relay hides the IP but is not a VPN');
+    assert.equal(detectVpn(listed('198.51.100.9'), 'UTC', now).methods.publicVPN, true);
+    const merged = openGeo([fx('GeoLite2-ASN-Test.mmdb'), fx('GeoLite2-City-Test.mmdb')], { tor_exit_node: lists.tor_exit_node });
+    assert.deepEqual(merged('89.160.20.115'), { asn: 29518, asnOrg: 'Bredband2 AB', country: 'SE', anonymous: [], relay: null }, 'no relay list: unknown');
+    assert.deepEqual(openGeo([], { relay: lists.relay })('172.224.226.1'), { ...none, anonymous: null, relay: true }, 'a relay list alone says nothing about VPNs');
+    assert.throws(() => openGeo([], { tor_exit_node: file('empty.txt', '# nothing\n') }), /no addresses/);
+    assert.throws(() => openGeo([], { vpn: lists.anonymous_vpn }), /unknown IP list flag: vpn/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 // Real (not test) databases, e.g. the free DB-IP Lite ASN + Country files (MaxMind format, CC-BY-4.0): GEO_DB=asn.mmdb,country.mmdb
@@ -48,12 +80,12 @@ test('openGeo on real databases (GEO_DB)', { skip: !process.env.GEO_DB && 'GEO_D
 
 test('detectVpn: timezone offset against the IP country, and known VPN ranges', () => {
   const se = { asn: 29518, country: 'SE', anonymous: [] };
-  assert.deepEqual(detectVpn(se, 'Europe/Stockholm', now), { result: false, methods: { timezoneMismatch: false, publicVPN: false, osMismatch: null } });
-  assert.deepEqual(detectVpn(se, 'Europe/Berlin', now), { result: false, methods: { timezoneMismatch: false, publicVPN: false, osMismatch: null } }, 'same offset');
-  assert.deepEqual(detectVpn(se, 'Asia/Saigon', now), { result: true, methods: { timezoneMismatch: true, publicVPN: false, osMismatch: null } });
+  assert.deepEqual(detectVpn(se, 'Europe/Stockholm', now), { result: false, methods: { timezoneMismatch: false, publicVPN: false, relay: null, osMismatch: null } });
+  assert.deepEqual(detectVpn(se, 'Europe/Berlin', now), { result: false, methods: { timezoneMismatch: false, publicVPN: false, relay: null, osMismatch: null } }, 'same offset');
+  assert.deepEqual(detectVpn(se, 'Asia/Saigon', now), { result: true, methods: { timezoneMismatch: true, publicVPN: false, relay: null, osMismatch: null } });
   assert.equal(detectVpn({ country: 'VN', anonymous: null }, 'Asia/Ho_Chi_Minh', now).methods.timezoneMismatch, false, 'zone aliases agree');
   assert.equal(detectVpn({ country: 'US', anonymous: null }, 'America/Denver', now).result, false, 'any zone of a multi-zone country');
-  assert.deepEqual(detectVpn({ country: null, anonymous: ['anonymous_vpn'] }, 'UTC', now), { result: true, methods: { timezoneMismatch: null, publicVPN: true, osMismatch: null } });
+  assert.deepEqual(detectVpn({ country: null, anonymous: ['anonymous_vpn'] }, 'UTC', now), { result: true, methods: { timezoneMismatch: null, publicVPN: true, relay: null, osMismatch: null } });
   assert.deepEqual(detectVpn({ country: 'SE', anonymous: null }, 'Mars/Base', now), null, 'bad zone and no VPN data: unknown');
   for (const info of [null, undefined, { asn: 1 }]) assert.equal(detectVpn(info, 'UTC', now), null);
 });
@@ -62,7 +94,7 @@ test('detectVpn: OS of the TCP stack (p0f) against the User-Agent', () => {
   const os = (userAgent, tcp) => detectVpn(null, null, now, userAgent, tcp)?.methods.osMismatch ?? null;
   const linux = { os: 'Linux', flavor: '2.2.x-3.x', shared: false };
   const windows = { os: 'Windows', flavor: 'NT kernel 5.x', shared: false };
-  assert.deepEqual(detectVpn(null, null, now, UA, linux), { result: true, methods: { timezoneMismatch: null, publicVPN: null, osMismatch: true } }, 'Windows UA over a Linux TCP stack');
+  assert.deepEqual(detectVpn(null, null, now, UA, linux), { result: true, methods: { timezoneMismatch: null, publicVPN: null, relay: null, osMismatch: true } }, 'Windows UA over a Linux TCP stack');
   assert.equal(os(UA, windows), false);
   assert.equal(os('Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/159.0 Mobile', linux), false, 'Android runs a Linux TCP stack');
   assert.equal(os('Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/159.0 Mobile', { os: 'Android', flavor: '4.x', shared: false }), false, 'p0f may name Android itself');
@@ -143,15 +175,15 @@ test('identify: a visitor moving to another /24 of the same ASN is matched; even
   const store = openStore(':memory:');
   const run = (ip, body = fixture) => identify({ store, body, ip, userAgent: UA, ja4: null, ipInfo: geo(ip), tokenSecret: 's', now });
   const a = run('1.128.0.1');
-  assert.deepEqual(a.event.ipInfo, { asn: 1221, asnOrg: 'Telstra Pty Ltd', country: null, anonymous: [] });
-  assert.deepEqual(a.event.vpn, { result: false, methods: { timezoneMismatch: null, publicVPN: false, osMismatch: null } }, 'no country: clock not checked');
+  assert.deepEqual(a.event.ipInfo, { asn: 1221, asnOrg: 'Telstra Pty Ltd', country: null, anonymous: [], relay: null });
+  assert.deepEqual(a.event.vpn, { result: false, methods: { timezoneMismatch: null, publicVPN: false, relay: null, osMismatch: null } }, 'no country: clock not checked');
   assert.equal(a.event.incognito, null);
   const moved = run('1.140.0.1');
   assert.equal(moved.event.method, 'fuzzy');
   assert.equal(moved.event.visitorId, a.event.visitorId);
   assert.equal(run('12.81.92.1').event.method, 'new', 'other ASN, other /24, no JA4: not a candidate');
   const vpn = run('81.2.69.142', { ...fixture, incognito: true });
-  assert.deepEqual(vpn.event.vpn, { result: true, methods: { timezoneMismatch: true, publicVPN: true, osMismatch: null } }, 'GB exit IP, Asia/Saigon clock');
+  assert.deepEqual(vpn.event.vpn, { result: true, methods: { timezoneMismatch: true, publicVPN: true, relay: null, osMismatch: null } }, 'GB exit IP, Asia/Saigon clock');
   assert.equal(vpn.event.incognito, true);
   assert.equal(run('1.128.0.1', { ...fixture, incognito: 'yes' }).event.incognito, null);
   store.close();
@@ -214,7 +246,7 @@ test('server asks p0f about the client address, also behind a proxy', async () =
     const e = store.getEvent((await post(url, { 'x-forwarded-for': '1.128.0.1' })).requestId);
     assert.deepEqual(asked, ['1.128.0.1'], 'p0f runs where the client connects and is asked about the client');
     assert.deepEqual(e.tcp, { os: 'Linux', flavor: '2.2.x-3.x', shared: false });
-    assert.deepEqual(e.vpn, { result: true, methods: { timezoneMismatch: null, publicVPN: null, osMismatch: true } }, 'Windows UA, Linux TCP');
+    assert.deepEqual(e.vpn, { result: true, methods: { timezoneMismatch: null, publicVPN: null, relay: null, osMismatch: true } }, 'Windows UA, Linux TCP');
   } finally { await app.close(); store.close(); }
 });
 

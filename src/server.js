@@ -182,7 +182,9 @@ if (import.meta.main) {
     process.exit(1);
   }
   const store = openStore(process.env.DB_FILE ?? 'visitorprint.db');
-  const geo = process.env.GEO_DB ? openGeo(process.env.GEO_DB.split(',')) : null;
+  // IP_LISTS=tor_exit_node=tor.txt,anonymous_vpn=vpn.txt,hosting_provider=datacenter.txt,relay=relay.csv
+  const lists = Object.fromEntries((process.env.IP_LISTS ?? '').split(',').filter(Boolean).map(pair => pair.split(/=(.*)/s, 2)));
+  const geo = process.env.GEO_DB || process.env.IP_LISTS ? openGeo(process.env.GEO_DB?.split(',') ?? [], lists) : null;
   const p0f = process.env.P0F_SOCKET ? openP0f(process.env.P0F_SOCKET) : null;
   const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', geo, p0f });
   const { url } = await app.listen(Number(process.env.PORT ?? (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');

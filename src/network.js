@@ -1,24 +1,53 @@
 import { readFileSync } from 'node:fs';
-import { connect, isIPv4 } from 'node:net';
+import { BlockList, connect, isIP, isIPv4 } from 'node:net';
 import { Reader } from 'mmdb-lib';
 
 const ANONYMOUS = ['anonymous_vpn', 'hosting_provider', 'public_proxy', 'residential_proxy', 'tor_exit_node'];
 
-// MaxMind-format databases (GeoLite2-ASN, GeoLite2-Country or -City, GeoIP2-Anonymous-IP) merged into one record per IP.
-// Returns null when no database knows the address (private ranges, loopback, bad input).
-export function openGeo(files) {
+// One address or CIDR per line; text after a comma or # is ignored (Apple's relay CSV adds country, region, city).
+// Bad lines are skipped; a file without one address is the wrong file.
+function readList(file) {
+  const list = new BlockList();
+  let count = 0;
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    const [address, bits] = line.split(/[,#]/)[0].trim().split('/');
+    const family = isIP(address);
+    if (!family) continue;
+    try {
+      list.addSubnet(address, bits === undefined ? (family === 4 ? 32 : 128) : Number(bits || NaN), 'ipv' + family);
+      count++;
+    } catch {} // prefix out of range or not a number ('1.2.3.0/' must not become /0)
+  }
+  if (!count) throw new Error(file + ': no addresses');
+  return list;
+}
+
+// MaxMind-format databases (GeoLite2-ASN, GeoLite2-Country or -City, GeoIP2-Anonymous-IP) merged into one record per IP,
+// plus free IP lists { flag: file }: flags such as anonymous_vpn, hosting_provider or tor_exit_node join `anonymous`;
+// `relay` (iCloud Private Relay egress ranges) sets `relay`. anonymous / relay are null when nothing could tell.
+// Returns null for bad input, and when no database knows the address and no list is loaded.
+// ponytail: lists are read at startup; restart after refreshing the files.
+export function openGeo(files = [], lists = {}) {
   const readers = files.map(file => new Reader(readFileSync(file)));
-  const hasAnonymous = readers.some(reader => /Anonymous-IP/i.test(reader.metadata.databaseType));
+  const blocks = Object.entries(lists).map(([flag, file]) => {
+    if (flag !== 'relay' && !ANONYMOUS.includes(flag)) throw new Error('unknown IP list flag: ' + flag);
+    return [flag, readList(file)];
+  });
+  const hasRelay = Object.hasOwn(lists, 'relay');
+  const hasAnonymous = blocks.length > Number(hasRelay) || readers.some(reader => /Anonymous-IP/i.test(reader.metadata.databaseType));
   return ip => {
     try {
-      const records = readers.map(reader => reader.get(ip)).filter(Boolean);
-      if (!records.length) return null;
+      const family = isIP(ip);
+      const records = family ? readers.map(reader => reader.get(ip)).filter(Boolean) : [];
+      if (!family || (!records.length && !blocks.length)) return null;
       const record = Object.assign({}, ...records);
+      const listed = blocks.filter(([, list]) => list.check(ip, 'ipv' + family)).map(([flag]) => flag);
       return {
         asn: record.autonomous_system_number ?? null,
         asnOrg: record.autonomous_system_organization ?? null,
         country: record.country?.iso_code ?? null,
-        anonymous: hasAnonymous ? ANONYMOUS.filter(flag => record['is_' + flag] === true) : null,
+        anonymous: hasAnonymous ? [...new Set([...ANONYMOUS.filter(flag => record['is_' + flag] === true), ...listed.filter(flag => flag !== 'relay')])] : null,
+        relay: hasRelay ? listed.includes('relay') : null,
       };
     } catch {
       return null;
@@ -28,8 +57,10 @@ export function openGeo(files) {
 
 const utcOffset = (timeZone, now) => new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'longOffset' }).formatToParts(now).find(part => part.type === 'timeZoneName').value;
 
-// VPN signs: the browser clock fits no timezone of the IP's country, the range is a known VPN (Anonymous-IP database), or the
-// TCP stack p0f saw belongs to another OS than the User-Agent claims (a proxy, or a spoofed UA).
+// VPN signs: the browser clock fits no timezone of the IP's country, the range is a known VPN (Anonymous-IP database or list),
+// a relay (iCloud Private Relay: hides the IP but keeps the region), or the TCP stack p0f saw belongs to another OS than the
+// User-Agent claims (a proxy, or a spoofed UA). Free VPN lists include every relay range (measured on X4BNet's), so a relay
+// address is not counted as a public VPN.
 // Offsets are compared, not zone names, so aliases (Asia/Saigon, Asia/Ho_Chi_Minh) agree. null = nothing could be checked.
 // ponytail: country-level only; a City database's time_zone would also catch a clock that is wrong within a large country.
 export function detectVpn(ipInfo, timezone, now = Date.now(), userAgent = null, tcp = null) {
@@ -41,10 +72,11 @@ export function detectVpn(ipInfo, timezone, now = Date.now(), userAgent = null, 
       timezoneMismatch = !zones.some(zone => utcOffset(zone, now) === own);
     }
   } catch {} // unknown zone or region
-  const publicVPN = ipInfo?.anonymous?.includes('anonymous_vpn') ?? null;
+  const relay = ipInfo?.relay ?? null;
+  const publicVPN = ipInfo?.anonymous ? ipInfo.anonymous.includes('anonymous_vpn') && relay !== true : null;
   const claimed = typeof userAgent === 'string' ? osFamily(userAgent) : null;
   const seen = tcp?.os && !tcp.shared ? osFamily(tcp.os) : null; // shared: p0f saw several OSes behind the address (NAT)
-  const methods = { timezoneMismatch, publicVPN, osMismatch: claimed && seen ? claimed !== seen : null };
+  const methods = { timezoneMismatch, publicVPN, relay, osMismatch: claimed && seen ? claimed !== seen : null };
   return Object.values(methods).every(value => value === null) ? null : { result: Object.values(methods).some(Boolean), methods };
 }
 
