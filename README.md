@@ -234,6 +234,10 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   cookies.
 - The free VPN lists catch commercial VPN servers, hosting ranges and Tor exits, not residential proxies or a VPN on a home
   line. The paid GeoIP2 Anonymous-IP database was tried only with MaxMind's test file.
+- Browsers only: no Android or iOS SDK, so none of the app identifiers Fingerprint Pro's SDKs add (Android ID, MediaDrm ID,
+  identifierForVendor).
+- The Server API reads events and visit histories only: it cannot update an event, search events or delete a visitor. The
+  database is yours: `DELETE FROM events WHERE visitor_id = ?` (`$1` on Postgres) removes one visitor's data.
 - No rate limiting and no data-retention job.
 - Requests from one /24 are identified one at a time (on Postgres across all server processes), so that two first visits
   of a browser arriving together (two tabs) get one visitorId. Visitors behind one carrier-grade NAT therefore queue.
