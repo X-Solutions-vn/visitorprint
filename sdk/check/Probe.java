@@ -4,7 +4,7 @@
 //   dalvikvm -cp dx.jar dx.dx.command.Main --dex --output=probe.dex classes
 //   API_KEY=<key> CLASSPATH=$PWD/probe.dex /system/bin/app_process64 / vn.xsolutions.visitorprint.Probe http://127.0.0.1:8080 token first <id> drm
 // args: endpoint, token file, label, a stand-in Android ID (Termux cannot read the real one), and drm, or plain to fail
-// MediaDrm as a phone without Widevine would. Prints the event's method and the answer, never an ID.
+// MediaDrm as a phone without Widevine would. Prints the event's method and the answer, never the device ID.
 package vn.xsolutions.visitorprint;
 
 import android.app.Application;

@@ -96,10 +96,14 @@ Measured on 2026-12-20 with the checks in `sdk/check` (see Tests). On the Redmi 
 compiled on the phone and run outside an app, read the Widevine ID through `MediaDrm`: the first call was `new`, the next
 `stored`, and with its token file deleted and another Android ID the same visitorId came back (`device`), also in a new
 process from a fresh build. With MediaDrm failing, as on a phone without Widevine, the Android ID did the same, and another
-Android ID got another visitorId. In the iOS 26.5 Simulator `VisitorPrint.swift` in an app got `new`, then `stored`; `device`
-with its token deleted; `stored` after a reinstall (the Keychain outlived the app); and after a reinstall with the token
-deleted `device` while another app of the same vendor stayed installed, a new visitorId once every app of the vendor was
-removed, as Apple documents for `identifierForVendor`. By fingerprintjs-android's stability table the
+Android ID got another visitorId. On an iPhone 16 Pro Max (iOS 27.3; the app signed with an ad hoc profile and installed
+with go-ios) and in the iOS 26.5 Simulator, `VisitorPrint.swift` in an app got `new`, then `stored`; `device` with its token
+deleted (on the iPhone also after an update installed over the app); `stored` after a reinstall (the Keychain outlived the
+app); after a reinstall with the token deleted, `device` while another app of the same vendor stayed installed; and a new
+visitorId once every app of the vendor was removed, as Apple documents for `identifierForVendor`. On the iPhone that other
+app kept the ID only if it had been opened once: installed but never opened, three reinstalls out of three got a new
+visitorId (the Simulator kept it). Apple also warns that ad hoc and development installs can change the ID, so this may
+differ for apps from the App Store. By fingerprintjs-android's stability table the
 Android ID changes with a factory reset and the MediaDrm ID usually does not; both change when the app is signed with
 another key. Vendors report MediaDrm IDs shared by several devices of some makers, so a device ID is not proof on its own.
 
@@ -344,8 +348,8 @@ download `extension1.txt.tar.gz` and `extension2.txt.tar.gz` from the FP-Stalker
 here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.85] [--wide 0.95]`
 (about 15 seconds on one PC).
 `sdk/check` holds the checks of the app SDKs, run by hand and not part of `npm test`: `Probe.java` on an Android phone in
-Termux (outside an app, with a made-up Android ID) and `main.swift` as an app in the iOS Simulator. How to build and run each
-is at the top of the file.
+Termux (outside an app, with a made-up Android ID) and `Probe.swift` as an app on an iPhone or in the iOS Simulator. How to
+build and run each is at the top of the file.
 
 ## Not covered (compared with Fingerprint Pro)
 
@@ -377,7 +381,7 @@ is at the top of the file.
   checks and the phone screen; the server adds JA4, HTTP/2, header order, IP, ASN, country, IP lists and p0f.
 - The app SDKs (see Apps) send the device ID and the token, none of the other device signals Fingerprint's SDKs collect, and
   are one file to copy, not a Maven or Swift package. The Android one ran on one phone outside an app (`app_process`), not
-  in an installed APK; the iOS one in the Simulator, not on a physical iPhone.
+  in an installed APK; the iOS one on one iPhone (ad hoc install) and in the Simulator, not installed from the App Store.
 - Smart signals are rules, not Fingerprint's trained models: anti-detect browsers patched in their engine replace no API in
   JavaScript and pass; a VM with GPU passthrough shows a real GPU and passes; `developerTools` is also `true` under automation
   (Playwright on Chromium and WebKit); `highActivity` uses a fixed threshold, not the customer's busiest 2%. No list ships for
