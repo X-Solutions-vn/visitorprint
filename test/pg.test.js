@@ -58,6 +58,10 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
         assert.equal(await store.visitorExists('V' + v), lite.visitorExists('V' + v));
       }
       assert.equal(await store.visitorExists('v1'), false);
+      // Device keys (apps): the latest event with the key names the visitor.
+      for (const [i, key] of [[0, 'k0'], [1, 'k1'], [2, 'k0']]) { const e = { ...events[i], requestId: 'd' + i, timestamp: 1_700_000_000_100 + i, deviceKey: key }; lite.saveEvent(e); await store.saveEvent(e); }
+      for (const key of ['k0', 'k1', 'none']) assert.equal(await store.deviceVisitor(key), lite.deviceVisitor(key));
+      assert.equal(await store.deviceVisitor('k0'), events[2].visitorId);
       for (const e of events) assert.deepEqual(await store.getEvent(e.requestId), e);
       assert.equal(await store.getEvent('missing'), null);
       assert.equal((await store.visits('V1')).length, 9);

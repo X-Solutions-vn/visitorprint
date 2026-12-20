@@ -9,9 +9,9 @@ import { matchKeys } from './match.js';
 // ponytail: no backfill. Older events keep those columns empty: they are candidates only on their own /24 (wide_key,
 // heavy_key) and count in velocity and search only by visitor and time (ip, linked_id, country), until they age out.
 const TABLE = id => `CREATE TABLE IF NOT EXISTS events (id ${id}, request_id TEXT NOT NULL UNIQUE, visitor_id TEXT NOT NULL, ts BIGINT NOT NULL, ip_prefix TEXT, ja4 TEXT, asn BIGINT, data TEXT NOT NULL);`;
-const COLUMNS = ['wide_key TEXT', 'heavy_key TEXT', 'ip TEXT', 'linked_id TEXT', 'country TEXT'];
+const COLUMNS = ['wide_key TEXT', 'heavy_key TEXT', 'ip TEXT', 'linked_id TEXT', 'country TEXT', 'device_key TEXT'];
 const addColumns = (have, ifNotExists = '') => COLUMNS.filter(column => !have.includes(column.split(' ')[0])).map(column => `ALTER TABLE events ADD COLUMN ${ifNotExists}${column};`).join('');
-const INDEXES = ['visitor_id', 'ip_prefix', 'ja4', 'asn', 'wide_key', 'ip', 'linked_id'].map(column => `CREATE INDEX IF NOT EXISTS events_${column}_ts ON events (${column}, ts);`).join('') +
+const INDEXES = ['visitor_id', 'ip_prefix', 'ja4', 'asn', 'wide_key', 'ip', 'linked_id', 'device_key'].map(column => `CREATE INDEX IF NOT EXISTS events_${column}_ts ON events (${column}, ts);`).join('') +
   'CREATE INDEX IF NOT EXISTS events_ts ON events (ts)';
 
 // Latest perVisitor ($5) in-filter events per visitor, at most limit ($6) rows. Visitors with an event sharing every heavy
@@ -28,9 +28,10 @@ const candidatesSql = withWideKey =>
   ' WHERE rn <= $5 ORDER BY best DESC, ts DESC, id DESC LIMIT $6';
 
 const SQL = {
-  insert: 'INSERT INTO events (request_id, visitor_id, ts, ip_prefix, ja4, asn, wide_key, heavy_key, ip, linked_id, country, data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)',
+  insert: 'INSERT INTO events (request_id, visitor_id, ts, ip_prefix, ja4, asn, wide_key, heavy_key, ip, linked_id, country, device_key, data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)',
   event: 'SELECT data FROM events WHERE request_id = $1',
   visitor: 'SELECT 1 FROM events WHERE visitor_id = $1 LIMIT 1',
+  device: 'SELECT visitor_id FROM events WHERE device_key = $1 ORDER BY ts DESC, id DESC LIMIT 1',
   candidates: candidatesSql(false),
   wideCandidates: candidatesSql(true),
   visits: 'SELECT data FROM events WHERE visitor_id = $1 ORDER BY ts DESC, id DESC LIMIT $2',
@@ -59,7 +60,7 @@ const column = value => typeof value === 'string' ? value.replaceAll('\0', '') :
 // The ja4 column holds the resumption-stable form so candidate lookup survives session resumption.
 const eventRow = e => {
   const { wideKey, heavyKey } = matchKeys(e.signals);
-  return [e.requestId, e.visitorId, e.timestamp, e.ipPrefix ?? null, ja4Stable(e.ja4 ?? null), e.ipInfo?.asn ?? null, wideKey, heavyKey, column(e.ip), column(e.linkedId), column(e.ipInfo?.country), JSON.stringify(e)];
+  return [e.requestId, e.visitorId, e.timestamp, e.ipPrefix ?? null, ja4Stable(e.ja4 ?? null), e.ipInfo?.asn ?? null, wideKey, heavyKey, column(e.ip), column(e.linkedId), column(e.ipInfo?.country), column(e.deviceKey), JSON.stringify(e)];
 };
 // [query name, arguments], or null when there is no network to look up by.
 const candidateQuery = ({ ipPrefix = null, ja4 = null, asn = null, since, limit = 500, perVisitor = 1, heavyKey = null, wideKey = null }) => {
@@ -126,6 +127,7 @@ export function openStore(file) {
     saveEvent(e) { q.insert.run(...eventRow(e)); },
     getEvent(requestId) { return toEvent(q.event.all(requestId)); },
     visitorExists(visitorId) { return q.visitor.all(visitorId).length > 0; },
+    deviceVisitor(deviceKey) { return q.device.all(deviceKey)[0]?.visitor_id ?? null; },
     candidates(o) { const query = candidateQuery(o); return query ? toCandidates(q[query[0]].all(...query[1])) : []; },
     visits(visitorId, { limit = 50 } = {}) { return toEvents(q.visits.all(visitorId, limit)); },
     velocity(o) { return toVelocity(velocityQueries(o).map(query => query && q[query[0]].get(...query[1]))); },
@@ -153,6 +155,7 @@ export async function openPgStore(url) {
       async saveEvent(e) { await q(SQL.insert, eventRow(e)); },
       async getEvent(requestId) { return toEvent(await q(SQL.event, [requestId])); },
       async visitorExists(visitorId) { return (await q(SQL.visitor, [visitorId])).length > 0; },
+      async deviceVisitor(deviceKey) { return (await q(SQL.device, [deviceKey]))[0]?.visitor_id ?? null; },
       async candidates(o) { const query = candidateQuery(o); return query ? toCandidates(await q(SQL[query[0]], query[1])) : []; },
       async visits(visitorId, { limit = 50 } = {}) { return toEvents(await q(SQL.visits, [visitorId, limit])); },
       async velocity(o) { return toVelocity(await Promise.all(velocityQueries(o).map(async query => query && (await q(SQL[query[0]], query[1]))[0]))); },

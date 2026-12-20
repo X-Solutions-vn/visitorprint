@@ -57,6 +57,34 @@ as before), a reload 0.6 KB (the page; the three scripts answer 304 Not Modified
 
 Send only `requestId` (or `sealedResult`) to your backend and look the result up there. Never trust a `visitorId` sent by the browser.
 
+### Apps
+
+There is no Android or iOS SDK; an app posts to `/identify` itself, with the IDs its platform keeps for it:
+
+```json
+{ "components": {}, "device": { "mediaDrmId": "<hex>", "androidId": "<hex>", "idfv": "<UUID>" }, "stored": ["<token>"] }
+```
+
+- Android: `mediaDrmId` is the SHA-256 (hex) of `MediaDrm(<Widevine UUID>).getPropertyByteArray(MediaDrm.PROPERTY_DEVICE_UNIQUE_ID)`,
+  as in `fingerprintjs-android` (MIT); `androidId` is `Settings.Secure.ANDROID_ID`. iOS: `idfv` is
+  `UIDevice.current.identifierForVendor?.uuidString`. Send what you have; the first of `mediaDrmId`, `androidId`, `idfv` that
+  is a real ID keys the device (8 to 256 characters of letters, digits and `+/=:.-`, not one repeated character such as an
+  all-zero UUID). `identifierForVendor` is nil after a restart until the first unlock: send no `idfv` then.
+- Keep the `token` from the answer and send it in `stored`: it wins as in a browser (`method: stored`). Without it (the app
+  was reinstalled or its data cleared), the device ID finds the visitor (`method: device`, confidence 1).
+- The server stores an HMAC of the ID with `TOKEN_SECRET` (event field `deviceKey`), never the ID itself.
+- An app is never fuzzy-matched: every unit of a model sends the same signals, and a device ID not seen before is another
+  device. BotD runs only in browsers, so a call with `device` is not counted as tampering for lacking it (a script posting
+  its own JSON can claim to be an app, as it can forge BotD's data).
+
+Measured on 2026-12-20. The Redmi Note 8 Pro (Android 11) read its Widevine ID through the NDK (`AMediaDrm`, the call behind
+`MediaDrm`) in two separate processes: the first call was `new`, a call without the token found the same visitorId
+(`device`), with the token `stored`, and another MediaDrm ID got a new one. An app built for the iOS 26.5 Simulator kept its
+visitorId through a reinstall while another app of the same vendor stayed installed (`device`) and got a new one when every
+app of the vendor was removed, as Apple documents for `identifierForVendor`. By fingerprintjs-android's stability table the
+Android ID changes with a factory reset and the MediaDrm ID usually does not; both change when the app is signed with
+another key. Vendors report MediaDrm IDs shared by several devices of some makers, so a device ID is not proof on its own.
+
 ```sh
 curl -H "Auth-API-Key: $API_KEY" https://your-site.example/events/<requestId>
 curl -H "Auth-API-Key: $API_KEY" "https://your-site.example/visitors/<visitorId>?limit=50"
@@ -65,7 +93,7 @@ curl -X PUT -H "Auth-API-Key: $API_KEY" -d '{"linkedId":"order-42","tag":{"note"
 curl -X DELETE -H "Auth-API-Key: $API_KEY" https://your-site.example/visitors/<visitorId>
 ```
 
-The event holds `visitorId`, `method` (`stored` | `fuzzy` | `new`), `confidence.score`, `ip`, `ja4`, `http2`, `headerOrder`, `ja4h` and `ja4t` (with `JA4PLUS=1`),
+The event holds `visitorId`, `method` (`stored` | `device` | `fuzzy` | `new`), `confidence.score`, `ip`, `ja4`, `http2`, `headerOrder`, `ja4h` and `ja4t` (with `JA4PLUS=1`),
 `ipInfo` (ASN, country, anonymous-IP flags, `relay`, `blocklist`), `tcp` (p0f's OS guess), `vpn`, `incognito`, `userAgent`, `bot` (BotD verdict recomputed on the server),
 `tampering` (BotD missing, UA header differs from the browser, a browser UA over a TLS client that offers no ALPN, platform
 mismatch, HTTP/2 stack of another browser than the UA claims; an iPhone showing the desktop site and iPadOS Safari send a
@@ -90,6 +118,7 @@ The write and search calls follow Fingerprint's Server API v3:
 ## How a visitor is identified
 
 1. **Stored ID.** The signed token lives in an httpOnly cookie, `localStorage` and IndexedDB. Any valid copy wins (`method: stored`).
+   An app without its token is found by its device ID (`method: device`, see Apps) and goes no further.
 2. **Fuzzy match.** With no token: candidates are visitors seen in the last 30 days from the same IPv4 /24 (IPv6 /64), the same
    ASN or the same stable JA4. Each signal is hashed; similarity is the weighted share of equal signals (canvas, WebGL, audio
    and fonts weigh most; timezone, language and screen weigh little). The best of each candidate's last 3 matching visits
@@ -266,7 +295,9 @@ out; Fingerprint leaves it out past 20,000).
 [maxmind/MaxMind-DB](https://github.com/maxmind/MaxMind-DB), Apache-2.0 or MIT, copied to `test/fixtures`, and a fake p0f).
 With `GEO_DB=asn.mmdb,country.mmdb` it also checks real databases (passes with DB-IP Lite 2026-12). They also cover the
 Server API search, update and delete with Fingerprint's error messages, the rate limit, compressed scripts and their 304s, velocity over its three windows and
-the 10,000-event cap, the suspect score, and a table from an older version gaining the new columns.
+the 10,000-event cap, the suspect score, a table from an older version gaining the new columns, and apps: a reinstalled app
+found by its device ID, two units of one model with every signal equal kept apart, and unusable IDs (empty, too short, an
+all-zero UUID) ignored.
 `test/e2e.test.js` drives real Microsoft Edge through `playwright-core` over HTTPS: same profile, cookie cleared (restored from
 localStorage), cookie and localStorage cleared (restored from IndexedDB), fresh context with a different timezone, locale and
 window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new visitor, anti-detect browser), a stealth-plugin
@@ -323,8 +354,9 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   line. The paid GeoIP2 Anonymous-IP database was tried only with MaxMind's test file.
 - Fewer signals than the 100+ Fingerprint Pro states: on Edge 159 the agent sends 42 FingerprintJS components, 23 BotD
   checks and the phone screen; the server adds JA4, HTTP/2, header order, IP, ASN, country, IP lists and p0f.
-- Browsers only: no Android or iOS SDK, so none of the app identifiers Fingerprint Pro's SDKs add (Android ID, MediaDrm ID,
-  identifierForVendor).
+- No Android or iOS SDK: an app reads Android ID, MediaDrm ID or identifierForVendor and posts them itself (see Apps), and
+  none of the other device signals Fingerprint's SDKs collect is sent or matched. Checked on one Android phone and the iOS
+  Simulator, not on a physical iPhone app.
 - Smart signals are rules, not Fingerprint's trained models: anti-detect browsers patched in their engine replace no API in
   JavaScript and pass; a VM with GPU passthrough shows a real GPU and passes; `developerTools` is also `true` under automation
   (Playwright on Chromium and WebKit); `highActivity` uses a fixed threshold, not the customer's busiest 2%. No list ships for

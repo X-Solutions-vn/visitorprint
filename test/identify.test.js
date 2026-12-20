@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { openStore } from '../src/store.js';
 import { signalsFrom } from '../src/match.js';
-import { MIN_SIGNALS, ipPrefix, signToken, verifyToken, detectBot, checkTampering, identify, VELOCITY_LIMIT } from '../src/identify.js';
+import { MIN_SIGNALS, ipPrefix, signToken, verifyToken, detectBot, checkTampering, identify, VELOCITY_LIMIT, deviceKey } from '../src/identify.js';
 
 const now = 1_700_000_000_000;
 const secret = 'test-secret';
@@ -264,5 +264,40 @@ test('velocity and high activity', async () => {
     const capped = await run({ store: busy, now: now + 2 * 86400000 + 1000, cookieToken, highActivity: 5000 });
     assert.deepEqual(capped.event.velocity.events, { intervals: { '5m': 2, '1h': 2 } });
     assert.deepEqual(capped.event.highActivity, { result: true, dailyRequests: VELOCITY_LIMIT + 1 });
+  } finally { store.close(); }
+});
+test('apps: a device ID finds the visitor after a reinstall, and units of one model stay apart', async () => {
+  const store = openStore(':memory:');
+  try {
+    // An app's body: no BotD, few components; the same model on one network sends the same ones.
+    const app = (device, o = {}) => identify({ store, body: { components: structuredClone(fixture.components), device, ...o.body }, ip: '203.0.113.7', userAgent: 'okhttp/4.12.0', tokenSecret: secret, now: now + (o.t ?? 0), cookieToken: o.token ?? null });
+    const drm = 'a3f1c2d4e5b6978812345678abcdef0123456789abcdef0123456789abcdef01';
+    const first = await app({ mediaDrmId: drm, androidId: '9e1b2c3d4f5a6b7c' });
+    assert.equal(first.event.method, 'new');
+    assert.equal(first.event.tampering.result, false, 'no BotD in an app is not tampering');
+    assert.match(first.event.deviceKey, /^[0-9a-f]{32}$/);
+    assert.ok(!JSON.stringify(first.event).includes(drm) && !JSON.stringify(first.event).includes('9e1b2c3d4f5a6b7c'), 'no raw ID kept');
+    // After a factory reset (no token): a new Android ID, the same MediaDrm ID.
+    const back = await app({ mediaDrmId: drm, androidId: '0000aaaa1111bbbb' }, { t: 1 });
+    assert.deepEqual([back.event.method, back.event.visitorId, back.event.confidence.score], ['device', first.event.visitorId, 1]);
+    assert.equal((await app({ mediaDrmId: drm }, { t: 2, token: first.visitorToken })).event.method, 'stored', 'the token comes first');
+    // Another unit of the model on the same /24: every component equal, its own MediaDrm ID. Fuzzy matching would merge them.
+    const twin = await app({ mediaDrmId: drm.replace('a3f1', 'b4e2') }, { t: 3 });
+    assert.equal(twin.event.method, 'new');
+    // No usable device ID: an all-zero UUID, an empty or too short value, another type.
+    for (const device of [{ idfv: '00000000-0000-0000-0000-000000000000' }, { androidId: '' }, { mediaDrmId: 'abc' }, { mediaDrmId: 42 }, 'x', null]) {
+      assert.equal(deviceKey(device, secret), null, JSON.stringify(device));
+      assert.equal((await app(device, { t: 4 })).event.deviceKey, null);
+    }
+    // Kinds never collide, and another secret gives other keys.
+    const idfv = 'E621E1F8-C36C-495A-93FC-0C247A3E6E5F';
+    assert.notEqual(deviceKey({ idfv }, secret), deviceKey({ androidId: idfv }, secret));
+    assert.notEqual(deviceKey({ idfv }, secret), deviceKey({ idfv }, 'other'));
+    assert.equal(deviceKey({ androidId: 'x'.repeat(16), idfv }, secret), deviceKey({ idfv }, secret), 'an unusable ID falls through to the next');
+    const phone = await app({ idfv }, { t: 5 });
+    assert.equal((await app({ idfv }, { t: 6 })).event.visitorId, phone.event.visitorId);
+    assert.equal(store.deviceVisitor(deviceKey({ idfv }, secret)), phone.event.visitorId);
+    store.deleteVisitor(phone.event.visitorId);
+    assert.equal((await app({ idfv }, { t: 7 })).event.method, 'new', 'a deleted visitor is not found by its device');
   } finally { store.close(); }
 });

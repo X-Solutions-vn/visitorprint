@@ -57,6 +57,20 @@ export function checkTampering(input = {}) {
   return { result: reasons.length > 0, reasons };
 }
 
+// Apps send the IDs their platform keeps (README, Apps). The visitor is keyed by the most lasting one sent: MediaDrm (kept
+// through most factory resets), else Android ID, else identifierForVendor. Stored as an HMAC: no raw ID in the database, and
+// servers with other secrets cannot join theirs. A constant (an all-zero UUID) would merge every device sending it: no key.
+// ponytail: one key per event; an app that stops sending its MediaDrm ID gets a new visitorId unless it sends its token.
+const DEVICE_IDS = ['mediaDrmId', 'androidId', 'idfv'];
+export function deviceKey(device, secret) {
+  for (const kind of DEVICE_IDS) {
+    const value = device?.[kind];
+    if (typeof value === 'string' && /^[\w+/=:.-]{8,256}$/.test(value) && new Set(value.toLowerCase().replace(/[^0-9a-z]/g, '')).size > 1)
+      return createHmac('sha256', secret).update(kind + ':' + value).digest('hex').slice(0, 32);
+  }
+  return null;
+}
+
 // A tag (identify body, PUT /events/:id): a plain object up to 16 KB of JSON, else null.
 export function plainTag(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return null;
@@ -169,9 +183,16 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       break;
     }
   }
+  // A body with `device` comes from an app (README, Apps). An app is never fuzzy-matched: every unit of a model sends the
+  // same signals, and a device ID not seen before is another device. It runs no BotD, so missing BotD is no tampering there.
+  const app = body.device != null, device = deviceKey(body.device, tokenSecret);
+  if (!visitorId && device) {
+    visitorId = await store.deviceVisitor(device);
+    if (visitorId) { method = 'device'; score = 1; }
+  }
   let m = { visitorId: null, score: 0 };
   if (!visitorId) {
-    if (Object.keys(signals).length >= MIN_SIGNALS) {
+    if (!app && Object.keys(signals).length >= MIN_SIGNALS) {
       // Visitors from the same /24 (/64) match at `threshold`. Visitors sharing only the ASN or the JA4 are far more
       // numerous, so they must look almost identical (see bench/fpstalker.mjs). The best score that passes its bar wins.
       // Not for phones and tablets: every unit of a model looks the same (one GPU, font set and screen; iOS Safari skips
@@ -224,11 +245,12 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     vpn: detectVpn(ipInfo, body.components.timezone?.value, now, userAgent, tcp),
     incognito: typeof body.incognito === 'boolean' ? body.incognito : null,
     userAgent: userAgent ?? null,
+    deviceKey: device,
     url: typeof body.url === 'string' ? body.url.slice(0, 2048) : null,
     linkedId,
     tag: plainTag(body.tag),
     bot,
-    tampering: checkTampering({ components: body.components, botd: body.botd, userAgent, ja4, http2, bot }),
+    tampering: checkTampering({ components: body.components, botd: body.botd, userAgent, ja4, http2, bot: app ? null : bot }),
     ...browserSignals(body.components, body.checks),
     ...ipSignals(ipInfo),
     velocity: counts,
