@@ -5,6 +5,7 @@ import { request, createServer as createHttpServer } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { connect } from 'node:net';
 import { createHmac, randomBytes } from 'node:crypto';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { openStore } from '../src/store.js';
 import { createServer } from '../src/server.js';
 import { unseal } from '../src/seal.js';
@@ -23,7 +24,7 @@ function call(url, { method = 'GET', headers = {}, data, secure = false } = {}) 
     const req = send(target, { method, headers, agent: false, ...(secure ? { ca: cert, servername: 'localhost' } : {}) }, res => {
       const chunks = [];
       res.on('data', chunk => chunks.push(chunk));
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+      res.on('end', () => { const raw = Buffer.concat(chunks); resolve({ status: res.statusCode, headers: res.headers, body: raw.toString('utf8'), raw }); });
     });
     req.on('error', reject);
     if (data !== undefined) req.write(data);
@@ -202,4 +203,31 @@ test('rate limit: identify calls per IP per minute', async t => {
   const limited = await post('192.0.2.1');
   assert.deepEqual([JSON.parse(limited.body), limited.headers['retry-after']], [{ error: 'too_many_requests' }, '60']);
   assert.equal((await call(url + '/events/search?limit=1', { headers: { 'auth-api-key': apiKey } })).status, 200, 'the Server API is not limited');
+});
+
+test('static files: brotli or gzip as accepted, an ETag, and 304 for a returning page', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  const plain = await call(url + '/fp.esm.js');
+  assert.equal(plain.headers['content-encoding'], undefined);
+  assert.equal(plain.headers.vary, 'accept-encoding');
+  assert.match(plain.headers.etag, /^"[\w-]{43}"$/);
+  assert.ok(plain.body.includes('murmurX64Hash128'));
+  const same = buffer => buffer;
+  for (const [accept, coding, decode] of [['gzip, deflate, br, zstd', 'br', brotliDecompressSync], ['GZIP', 'gzip', gunzipSync],
+    ['br;q=0, gzip;q=0.5', 'gzip', gunzipSync], ['br; q=0.000, gzip;q=0', undefined, same], ['identity', undefined, same]]) {
+    const r = await call(url + '/fp.esm.js', { headers: { 'accept-encoding': accept } });
+    assert.equal(r.headers['content-encoding'], coding, accept);
+    assert.deepEqual(decode(r.raw), plain.raw, accept);
+    assert.equal(r.headers.etag, coding ? plain.headers.etag.slice(0, -1) + '-' + coding + '"' : plain.headers.etag, accept);
+  }
+  const br = await call(url + '/fp.esm.js', { headers: { 'accept-encoding': 'br' } });
+  const returning = await call(url + '/fp.esm.js', { headers: { 'if-none-match': 'W/"other", ' + br.headers.etag, 'accept-encoding': 'br' } });
+  assert.deepEqual([returning.status, returning.body, returning.headers.etag], [304, '', br.headers.etag]);
+  assert.equal((await call(url + '/fp.esm.js', { headers: { 'if-none-match': br.headers.etag, 'accept-encoding': 'gzip' } })).status, 200, 'a brotli copy does not stand for gzip');
+  assert.equal((await call(url + '/fp.esm.js', { headers: { 'if-none-match': plain.headers.etag } })).status, 304);
+  assert.equal((await call(url + '/fp.esm.js', { headers: { 'if-none-match': '"old"' } })).status, 200);
+  assert.equal((await call(url + '/agent.js', { headers: { 'if-none-match': plain.headers.etag } })).status, 200, 'another file, another ETag');
 });

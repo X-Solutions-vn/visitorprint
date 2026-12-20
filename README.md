@@ -51,6 +51,9 @@ const { requestId, visitorId, visitorFound, confidence, sealedResult } = await a
 Optional `load({ frame: 'https://<another domain>/frame.html' })` turns on incognito detection for Chromium browsers:
 `public/frame.html` served from another site (a different registrable domain, e.g. this server under a second domain; see Incognito below).
 
+The scripts go out with brotli or gzip and an ETag. Measured in Edge 159: a first visit downloads 41 KB (168 KB uncompressed,
+as before), a reload 0.6 KB (the page; the three scripts answer 304 Not Modified).
+
 Send only `requestId` (or `sealedResult`) to your backend and look the result up there. Never trust a `visitorId` sent by the browser.
 
 ```sh
@@ -247,7 +250,7 @@ out; Fingerprint leaves it out past 20,000).
 `npm test` runs unit and server tests (the network tests use the test databases published in
 [maxmind/MaxMind-DB](https://github.com/maxmind/MaxMind-DB), Apache-2.0 or MIT, copied to `test/fixtures`, and a fake p0f).
 With `GEO_DB=asn.mmdb,country.mmdb` it also checks real databases (passes with DB-IP Lite 2026-12). They also cover the
-Server API search, update and delete with Fingerprint's error messages, the rate limit, velocity over its three windows and
+Server API search, update and delete with Fingerprint's error messages, the rate limit, compressed scripts and their 304s, velocity over its three windows and
 the 10,000-event cap, the suspect score, and a table from an older version gaining the new columns.
 `test/e2e.test.js` drives real Microsoft Edge through `playwright-core` over HTTPS: same profile, cookie cleared (restored from
 localStorage), cookie and localStorage cleared (restored from IndexedDB), fresh context with a different timezone, locale and
@@ -315,6 +318,10 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   limit. Visitors behind one NAT share it.
 - A database from an older version gets the new columns when it opens, without backfill: its older events are candidates
   only on their own /24, and count in velocity and search only by visitor and time, until they age out.
+- No JA4H, JA4T or JA4S: under the FoxIO License 1.1 they need an OEM licence to be embedded in a commercial product. Only
+  JA4 (BSD-3) is used; header order, the HTTP/2 fingerprint and p0f's TCP check cover part of the same ground.
+- No mouse or keyboard behaviour, which bot-management vendors (Akamai, DataDome, HUMAN) add.
+- Browser releases change signals: rerun the end-to-end tests and watch the share of `new` visitors after each one.
 - Requests from one /24 are identified one at a time (on Postgres across all server processes), so that two first visits
   of a browser arriving together (two tabs) get one visitorId. Visitors behind one carrier-grade NAT therefore queue.
 

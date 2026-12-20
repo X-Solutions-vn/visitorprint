@@ -116,7 +116,9 @@ test('smart signals from the agent: overrides hidden behind a patched toString, 
   const stealth = await visit(ctx);
   assert.deepEqual(stealth.ev.antiDetectBrowser, { result: true, apis: ['Navigator.hardwareConcurrency'] });
   await ctx.close();
-  const plain = await visit(await human.newContext({ ignoreHTTPSErrors: true }));
+  const plainContext = await human.newContext({ ignoreHTTPSErrors: true });
+  const plain = await visit(plainContext);
+  await plainContext.close();
   assert.deepEqual(plain.ev.antiDetectBrowser, { result: false, apis: [] });
   assert.deepEqual(plain.ev.virtualMachine, { result: false });
   assert.deepEqual(plain.ev.privacySettings, { result: false });

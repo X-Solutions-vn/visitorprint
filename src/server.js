@@ -2,7 +2,9 @@ import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer, BlockList, isIP } from 'node:net';
 import { TLSSocket, createSecureContext } from 'node:tls';
 import { Duplex } from 'node:stream';
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { brotliCompress, gzip } from 'node:zlib';
+import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -94,6 +96,23 @@ function rateLimiter(limit, windowMs = 60000) {
     hits.set(ip, count);
     return count <= limit;
   };
+}
+
+// Static files: brotli or gzip when the browser takes it, compressed once per version of each file and off the main thread
+// (brotli's best level takes 0.1 s on fp.esm.js), with an ETag per version and coding, so a returning page costs a 304.
+// ponytail: not minified (fp.esm.js: 127 KB, 31 KB with brotli, 14 KB minified as well); add a build step when the first
+// load matters.
+const COMPRESS = { br: promisify(brotliCompress), gzip: promisify(gzip) };
+const packed = new Map();
+function pack(file, identity) {
+  const hash = createHash('sha256').update(identity).digest('base64url');
+  if (packed.get(file)?.hash !== hash) packed.set(file, { hash, identity });
+  return packed.get(file);
+}
+// The first of br and gzip that accept-encoding lists without q=0; null = send it as is.
+function encoding(accept = '') {
+  const accepted = String(accept).split(',').map(part => part.trim().toLowerCase().split(/\s*;\s*/)).filter(([, q]) => !/^q=0(\.0*)?$/.test(q ?? '')).map(([name]) => name);
+  return ['br', 'gzip'].find(name => accepted.includes(name)) ?? null;
 }
 
 // The request's JSON body: { body }, { invalid: true }, or null once answered 413 (over max bytes).
@@ -216,9 +235,16 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
       }
       if (req.method === 'GET' && staticFiles[pathname]) {
         try {
-          const data = await readFile(staticFiles[pathname][0]);
-          res.writeHead(200, { 'content-type': staticFiles[pathname][1], 'cache-control': 'no-cache' });
-          res.end(data);
+          const [file, type] = staticFiles[pathname];
+          const entry = pack(file, await readFile(file));
+          const coding = encoding(req.headers['accept-encoding']);
+          const etag = '"' + entry.hash + (coding ? '-' + coding : '') + '"';
+          const headers = { 'content-type': type, 'cache-control': 'no-cache', etag, vary: 'accept-encoding' };
+          const ifNoneMatch = String(req.headers['if-none-match'] ?? '').split(',').map(tag => tag.trim().replace(/^W\//, ''));
+          if (ifNoneMatch.includes(etag) || ifNoneMatch.includes('*')) { res.writeHead(304, headers); res.end(); return; }
+          const body = coding ? await (entry[coding] ??= COMPRESS[coding](entry.identity)) : entry.identity;
+          res.writeHead(200, coding ? { ...headers, 'content-encoding': coding } : headers);
+          res.end(body);
         } catch (error) { if (error.code === 'ENOENT') json(404, { error: 'not_found' }); else throw error; }
         return;
       }
