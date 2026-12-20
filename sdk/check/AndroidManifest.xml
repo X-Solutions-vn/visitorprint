@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app of Probe.java, started from adb (no launcher icon). Cleartext for a test server on http://127.0.0.1. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="vn.xsolutions.visitorprint.probe">
+  <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="30" />
+  <uses-permission android:name="android.permission.INTERNET" />
+  <application android:label="visitorprint check" android:usesCleartextTraffic="true">
+    <activity android:name="vn.xsolutions.visitorprint.Probe" android:exported="true" />
+  </application>
+</manifest>
