@@ -31,6 +31,7 @@ node src/server.js            # https://0.0.0.0:8443, demo page at /
 | `GEO_DB` | comma-separated MaxMind-format `.mmdb` files: GeoLite2-ASN + GeoLite2-Country or -City, or the free [DB-IP Lite](https://db-ip.com/db/lite.php) ASN + Country (CC-BY-4.0, credit DB-IP); optionally GeoIP2-Anonymous-IP |
 | `IP_LISTS` | comma-separated `flag=file` pairs of free IP lists (one address or CIDR per line; see Network signals): `tor_exit_node`, `anonymous_vpn`, `hosting_provider`, `public_proxy`, `residential_proxy` join `ipInfo.anonymous`; `relay` sets `ipInfo.relay`; `email_spam`, `attack_source` join `ipInfo.blocklist` (see Smart signals) |
 | `P0F_SOCKET` | API socket of a p0f 3 daemon on this host (`p0f -i <iface> -s /run/p0f.sock`, as root, Linux only) |
+| `JA4PLUS=1` | record `ja4h` and, on Linux, `ja4t` (FoxIO License 1.1: non-commercial use only, see Network signals). Not behind a proxy |
 | `DATABASE_URL` | `postgres://user:password@host:5432/db`: keep events in Postgres (the table is created on start), so several server processes can share them. Without it, SQLite |
 | `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db` (SQLite, one process), 8443/8080, `0.0.0.0` |
 | `RATE_LIMIT` | identify calls per minute per client IP; past it `429` with `retry-after: 60`. Unset or 0: no limit |
@@ -64,7 +65,7 @@ curl -X PUT -H "Auth-API-Key: $API_KEY" -d '{"linkedId":"order-42","tag":{"note"
 curl -X DELETE -H "Auth-API-Key: $API_KEY" https://your-site.example/visitors/<visitorId>
 ```
 
-The event holds `visitorId`, `method` (`stored` | `fuzzy` | `new`), `confidence.score`, `ip`, `ja4`, `http2`, `headerOrder`,
+The event holds `visitorId`, `method` (`stored` | `fuzzy` | `new`), `confidence.score`, `ip`, `ja4`, `http2`, `headerOrder`, `ja4h` and `ja4t` (with `JA4PLUS=1`),
 `ipInfo` (ASN, country, anonymous-IP flags, `relay`, `blocklist`), `tcp` (p0f's OS guess), `vpn`, `incognito`, `userAgent`, `bot` (BotD verdict recomputed on the server),
 `tampering` (BotD missing, UA header differs from the browser, a browser UA over a TLS client that offers no ALPN, platform
 mismatch, HTTP/2 stack of another browser than the UA claims; an iPhone showing the desktop site and iPadOS Safari send a
@@ -178,6 +179,17 @@ or nothing (no score), and by default it sends a sample of runs to its vendor an
 - **HTTP/2** (fingerproxy, Akamai format): SETTINGS, WINDOW_UPDATE and pseudo-header order are a signal; PRIORITY is dropped
   because it grows with every stream. Pseudo-header order differs per engine (Edge `m,a,s,p`, Firefox `m,p,a,s`, WebKit `m,s,a,p`).
 - **Header order** is recorded only without a proxy (a Go proxy rewrites it).
+- **JA4H / JA4T** (`JA4PLUS=1`, off by default). JA4H hashes the request: method, HTTP version, header names in order,
+  whether Cookie and Referer are sent, the first Accept-Language, cookie names and values. JA4T is the client's SYN: TCP
+  window, options, MSS and window scale. Both belong to FoxIO's JA4+, which is not BSD like JA4 but under the
+  [FoxIO License 1.1](https://github.com/FoxIO-LLC/ja4/blob/main/LICENSE): use for your own non-commercial or internal
+  purposes only; using them to give value to paying customers, even without showing them the fingerprints, needs an OEM
+  licence from FoxIO, and the methods are patent pending. `src/ja4plus.js` carries that notice: keep it with every copy.
+  Written from FoxIO's spec; equal to the values in its Wireshark plugin's test data for 20 requests and 2 SYNs (IPv4 and
+  IPv6). JA4T reads the SYN Linux keeps for each connection (`TCP_SAVED_SYN`, through Node 26's experimental `node:ffi`,
+  which prints a warning on start); on other systems it is `null`. Neither is taken behind a proxy (the proxy's own
+  headers and SYN arrive), and neither is used for matching: JA4H changes with the cookie and Referer, and header order and
+  p0f cover the rest. Edge 159's identify request is `po11nr…` on a first visit and `po11cr…` once it has the cookie.
 - **ASN / VPN**: `vpn.methods.timezoneMismatch` is set when the browser clock fits no timezone of the IP's country.
   `publicVPN` comes from the paid GeoIP2 Anonymous-IP database or, free, from `IP_LISTS`:
   [Tor bulk exit list](https://check.torproject.org/torbulkexitlist) (`tor_exit_node`),
@@ -234,6 +246,7 @@ without checks, no IP list for it):
 | `antiDetectBrowser` | `{ result, apis }`: browser APIs a script replaced (canvas, WebGL, audio, `navigator`, `screen`, timezone, `Function.prototype.toString`). A native function prints `[native code]` under its own name, has no `prototype`, sits on the prototype and not the object, and a native getter refuses an object that is not a real instance |
 | `tor`, `proxy` | the IP is on the `tor_exit_node` list; on `public_proxy` (`details.proxyType: data_center`) or `residential_proxy` (`residential`) |
 | `ipBlocklist` | `{ result, details: { emailSpam, attackSource } }` from the `email_spam` and `attack_source` lists |
+| `behavior` | not one of Fingerprint's: mouse, touch and keyboard input on the page between `load()` and `get()`, as counts `{ moves, clicks, keys, touches, synthetic }` (never which key or where). `synthetic` counts input events a page script dispatched itself, as form-filling scripts do. Adds nothing to the suspect score |
 | `suspectScore` | `{ result }`: the sum of Fingerprint's published web weights for the signals that fired: virtual machine, Tor, data-center proxy and email spam 14, attack source 13, tampering, anti-detect browser and developer tools 8, bot 7, privacy settings, residential proxy and high activity 6, incognito, public VPN and relay 4, timezone mismatch 3 (velocity and the OS-mismatch VPN method do not count, as in Fingerprint) |
 
 The agent sends its checks next to the components, not in them, so they never change the visitor's signals. Measured on
@@ -260,12 +273,15 @@ window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new vi
 override behind a patched `toString` (anti-detect browser), Edge without a GPU (virtual machine), an InPrivate window (incognito with a
 frame on 127.0.0.1, same visitor), a non-automated browser (not flagged as a bot) and phones (mobile emulation) that differ
 only in screen width (two models, two visitor IDs), and two units of one phone model on two networks of one carrier
-(two visitor IDs; a desktop browser on those networks is matched). It is skipped when Edge is not installed. `test/proxy.e2e.test.js` puts the real fingerproxy binary in front
+(two visitor IDs; a desktop browser on those networks is matched), JA4H of the agent's request, and mouse and keyboard input
+(counted as a person's) next to events a page script dispatched (counted as `synthetic`). It is skipped when Edge is not installed. `test/proxy.e2e.test.js` puts the real fingerproxy binary in front
 (`FINGERPROXY_BIN=/path/to/fingerproxy`) and checks JA4, HTTP/2 and incognito with Edge, Firefox (normal and private) and WebKit
 (on-disk profile and private session) and Brave (`BRAVE_BIN`; two profiles and a private window, passes with Brave 1.101), that
 each private window keeps its browser's visitor ID and that engines are never merged; browsers that are not installed are
 skipped. `test/p0f.e2e.test.js` asks a real p0f (`P0F_SOCKET`, Linux; passes in
 WSL with p0f 3.09b started as root with `p0f -i any -s /run/p0f.sock`, run by a Linux build of Node).
+`test/ja4plus.test.js` checks JA4H and JA4T against FoxIO's test data and the fields the server records; on Linux also
+the SYN of a real connection (passes in WSL with the Linux build of Node 26).
 `test/pg.test.js` needs a Postgres server (`TEST_DATABASE_URL=postgres://...`; passes on PostgreSQL 18.7) and works in a
 throw-away schema: the Postgres store returns the same candidates, visits, events, velocity counts and search pages as SQLite
 for 200 events and 1,280 candidate queries, four processes starting together create the table once (without the advisory lock
@@ -320,9 +336,12 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   limit. Visitors behind one NAT share it.
 - A database from an older version gets the new columns when it opens, without backfill: its older events are candidates
   only on their own /24, and count in velocity and search only by visitor and time, until they age out.
-- No JA4H, JA4T or JA4S: under the FoxIO License 1.1 they need an OEM licence to be embedded in a commercial product. Only
-  JA4 (BSD-3) is used; header order, the HTTP/2 fingerprint and p0f's TCP check cover part of the same ground.
-- No mouse or keyboard behaviour, which bot-management vendors (Akamai, DataDome, HUMAN) add.
+- JA4H and JA4T are off by default for their licence (see Network signals) and JA4T needs Linux. JA4S is not computed: it
+  fingerprints a server's reply, which here is always this server's own.
+- Mouse and keyboard input is only counted (`behavior`), not scored: bot-management vendors (Akamai, DataDome, HUMAN) train
+  models on movement paths and key timing across many sites. Automation driving a real browser (Playwright, Selenium,
+  CDP) sends trusted input and is counted as a person (checked with Playwright on Edge 159); only a page script's own
+  events count as `synthetic`. A page that calls `get()` straight after `load()` gets zeros.
 - Browser releases change signals: rerun the end-to-end tests and watch the share of `new` visitors after each one.
 - Requests from one /24 are identified one at a time (on Postgres across all server processes), so that two first visits
   of a browser arriving together (two tabs) get one visitorId. Visitors behind one carrier-grade NAT therefore queue.

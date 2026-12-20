@@ -134,6 +134,21 @@ function overridden() {
   return names;
 }
 
+// Mouse, touch and keyboard input since load(): counts only, never which key or where. synthetic: input events a page script
+// dispatched itself (isTrusted false), as scripts that fill and click a page do. Automation through the browser (Playwright,
+// Selenium) sends trusted input and is not counted there.
+function watchInput() {
+  const input = { moves: 0, clicks: 0, keys: 0, touches: 0, synthetic: 0 };
+  const count = event => {
+    if (!event.isTrusted) input.synthetic++;
+    else if (event.type === 'pointermove') input.moves++;
+    else if (event.type === 'pointerdown') input[event.pointerType === 'touch' ? 'touches' : 'clicks']++;
+    else if (event.type === 'keydown') input.keys++;
+  };
+  for (const type of ['pointermove', 'pointerdown', 'mousemove', 'mousedown', 'keydown']) addEventListener(type, count, { capture: true, passive: true });
+  return input;
+}
+
 function lsGet() { try { return localStorage.getItem(KEY); } catch { return null; } }
 function lsSet(value) { try { localStorage.setItem(KEY, value); } catch {} }
 
@@ -142,6 +157,7 @@ export async function load({ endpoint = '', frame = null } = {}) {
   // Started first and given 3 s from here: a frame from another site needs a new renderer process, which took up to 2 s on a
   // busy desktop (measured). get() right after load() waits for the rest of those 3 s at most, a later get() not at all.
   const privacy = settle(incognito(frame).catch(() => null), 3000);
+  const input = watchInput();
   const [FP, BotD] = await Promise.all([import(endpoint + '/fp.esm.js'), import(endpoint + '/botd.esm.js')]);
   const [fp, botd] = await Promise.all([FP.load({ monitoring: false }), BotD.load({ monitoring: false })]);
   return {
@@ -150,7 +166,7 @@ export async function load({ endpoint = '', frame = null } = {}) {
       const phone = phoneScreen();
       if (phone) components.phoneScreen = { value: phone };
       const stored = [lsGet(), idbToken].filter(t => typeof t === 'string');
-      const checks = { devtoolsMs: devtoolsMs(), canvasNoise: canvasNoise(), overridden: overridden() };
+      const checks = { devtoolsMs: devtoolsMs(), canvasNoise: canvasNoise(), overridden: overridden(), input };
       const res = await fetch(endpoint + '/identify', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },

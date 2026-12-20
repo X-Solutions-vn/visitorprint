@@ -20,7 +20,7 @@ let human, app, store, base;
 describe('browser end-to-end (Microsoft Edge, TLS)', { skip: !browser && 'Microsoft Edge not installed' }, () => {
 before(async () => {
   store = openStore(':memory:');
-  app = createServer({ store, tokenSecret: 'e2e', apiKey: API, tls: TLS });
+  app = createServer({ store, tokenSecret: 'e2e', apiKey: API, tls: TLS, ja4plus: true });
   const { port } = await app.listen(0, '127.0.0.1');
   base = 'https://localhost:' + port;
   human = await chromium.launch({ channel: 'msedge', headless: true, args: HUMAN });
@@ -48,6 +48,10 @@ test('same browser profile keeps its visitorId; event has real Edge JA4', async 
   assert.equal(b.visitorFound, true);
   assert.equal(b.ev.method, 'stored');
   assert.match(a.ev.ja4, /^t13d\d{4}h2_[0-9a-f]{12}_[0-9a-f]{12}$/, 'real Edge ClientHello (first offered ALPN is h2)');
+  // The agent's fetch: POST over HTTP/1.1 with the page as Referer; the visitor cookie from the second visit on.
+  assert.match(a.ev.ja4h, /^po11nr\d{2}[0-9a-z]{4}_[0-9a-f]{12}_0{12}_0{12}$/);
+  assert.match(b.ev.ja4h, /^po11cr\d{2}[0-9a-z]{4}_[0-9a-f]{12}_[0-9a-f]{12}_[0-9a-f]{12}$/);
+  assert.equal(b.ev.ja4h.slice(6, 13) + b.ev.ja4h.split('_')[1], a.ev.ja4h.slice(6, 13) + a.ev.ja4h.split('_')[1], 'same headers, cookie aside');
   assert.deepEqual(a.ev.bot, { result: 'bad', kind: 'headless_chrome' });
   assert.deepEqual(a.ev.tampering, { result: false, reasons: [] });
   await ctx.close();
@@ -196,6 +200,24 @@ test('InPrivate window is reported as incognito when a frame from another site i
     const c = await visit(inprivate, path);
     assert.equal(c.ev.incognito, false, 'a normal window of the same profile');
   } finally { await inprivate.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('input counts: real mouse and keyboard input, and events a page script dispatched', async () => {
+  const ctx = await human.newContext({ ignoreHTTPSErrors: true });
+  // A page on the server's origin that waits for the visitor before calling get().
+  await ctx.route(base + '/input.html', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><input id="q"><script type="module">import { load } from "/agent.js"; window.agent = await load();</script>' }));
+  const p = await ctx.newPage();
+  await p.goto(base + '/input.html');
+  await p.waitForFunction(() => window.agent, null, { timeout: 30000 });
+  await p.mouse.move(200, 120, { steps: 5 });
+  await p.click('#q');
+  await p.keyboard.type('abc');
+  await p.evaluate(() => { for (let i = 0; i < 4; i++) document.dispatchEvent(new MouseEvent('mousemove')); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'x' })); });
+  const { requestId } = await p.evaluate(() => window.agent.get());
+  await ctx.close();
+  const { moves, ...rest } = store.getEvent(requestId).behavior;
+  assert.ok(moves >= 5, 'moves ' + moves);
+  assert.deepEqual(rest, { clicks: 1, keys: 3, touches: 0, synthetic: 5 });
 });
 
 test('non-automated browser is not flagged as bot', async () => {

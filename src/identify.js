@@ -104,6 +104,7 @@ export const suspectScore = event => SUSPECT_WEIGHTS.reduce((sum, [fired, weight
 
 // Smart signals from the browser: its WebGL renderer, and the agent's checks (sent outside components, so they never change
 // the visitor's signals). null = cannot tell (no WebGL, an agent without checks).
+const INPUT = ['moves', 'clicks', 'keys', 'touches', 'synthetic'];
 export function browserSignals(components, checks) {
   checks = checks !== null && typeof checks === 'object' ? checks : {};
   const gl = components?.webGlBasics?.value;
@@ -119,6 +120,8 @@ export function browserSignals(components, checks) {
     // Browser APIs a script replaced (see the agent): spoofing extensions, stealth plugins, anti-detect browsers patched in JS.
     // ponytail: browsers patched in their engine pass; Fingerprint adds a model trained on its traffic.
     antiDetectBrowser: apis ? { result: apis.length > 0, apis } : null,
+    // Not a Fingerprint signal (bot-management vendors use input): the agent's input counts since load(), see the agent.
+    behavior: INPUT.every(key => Number.isSafeInteger(checks.input?.[key]) && checks.input[key] >= 0) ? Object.fromEntries(INPUT.map(key => [key, checks.input[key]])) : null,
   };
 }
 // Smart signals from the IP's lists and databases (see openGeo). Anonymous-IP flags: public_proxy counts as a data center
@@ -151,7 +154,7 @@ export function identify(options) {
 
 // The store may be synchronous (SQLite) or return promises (Postgres); every call is awaited.
 // highActivity: more events of the visitor in 24 hours than this flags it (Fingerprint flags its customer's top 2%); 0 = off.
-async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, highActivity = 100 }) {
+async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, highActivity = 100 }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
   const signals = signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
   const prefix = ipPrefix(ip);
@@ -214,6 +217,8 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     ja4: ja4 ?? null,
     http2: http2 ?? null,
     headerOrder: headerOrder ?? null,
+    ja4h: ja4h ?? null,
+    ja4t: ja4t ?? null,
     ipInfo: ipInfo ?? null,
     tcp: tcp ?? null,
     vpn: detectVpn(ipInfo, body.components.timezone?.value, now, userAgent, tcp),

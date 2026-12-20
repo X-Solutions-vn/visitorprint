@@ -12,6 +12,7 @@ import { readFile } from 'node:fs/promises';
 import { openStore, openPgStore } from './store.js';
 import { identify, plainTag } from './identify.js';
 import { ja4 as getJa4 } from './ja4.js';
+import { ja4h as getJa4h, synReader } from './ja4plus.js';
 import { seal, signWebhook } from './seal.js';
 import { openGeo, openP0f } from './network.js';
 
@@ -131,13 +132,16 @@ async function readJson(req, max, json) {
 // A JA4 header is read only from fingerproxy or when named (ja4Header): proxies pass on headers a client sends itself
 // (through Cloudflare a client's own x-ja4 and cf-ja4 reached the server), so name only one the edge always overwrites.
 // rateLimit: identify calls per minute per IP (0 = none). highActivity: see identify().
-export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 0, highActivity = undefined } = {}) {
+// ja4plus: record JA4H and (Linux) JA4T, FoxIO License 1.1 (see src/ja4plus.js); only without a proxy, which sends its own.
+export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 0, highActivity = undefined, ja4plus = false } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
   const allow = rateLimit > 0 ? rateLimiter(rateLimit) : null;
   // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
   // so the client is that many entries from the right); true trusts the whole header (left-most entry, spoofable).
   const hops = trustProxy === true ? Infinity : Math.max(fingerproxy ? 1 : 0, Math.trunc(Number(trustProxy)) || 0);
   ja4Header = ja4Header ? ja4Header.toLowerCase() : null;
+  ja4plus = ja4plus && !hops;
+  const syn = ja4plus ? synReader() : null;
   const rawSockets = new Set();
   const server = createHttpServer(async (req, res) => {
     const json = (status, value, headers = {}) => {
@@ -166,7 +170,9 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         if (cookie) { try { cookieToken = decodeURIComponent(cookie.slice(cookieName.length + 1)); } catch {} }
         const tcp = p0f ? await p0f(ip) : null;
         let result;
-        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret, highActivity }); }
+        const ja4h = ja4plus ? getJa4h(req) : null;
+        const ja4t = req.socket.ja4t ?? null;
+        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ja4h, ja4t, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret, highActivity }); }
         catch (error) { if (error instanceof TypeError) { json(400, { error: 'invalid_body' }); return; } throw error; }
         const response = { requestId: result.event.requestId, visitorId: result.event.visitorId, visitorFound: result.event.visitorFound, confidence: result.event.confidence, token: result.visitorToken };
         if (sealKey) response.sealedResult = seal(result.event, sealKey);
@@ -254,10 +260,12 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
     }
   });
   server.on('clientError', (error, socket) => socket.destroy());
+  if (syn && !tls) server.on('connection', socket => { socket.ja4t = syn.read(socket); });
   let front = null;
   if (tls) {
     const context = createSecureContext({ key: tls.key, cert: tls.cert });
     front = createNetServer(sock => {
+      const ja4t = syn?.read(sock) ?? null;
       rawSockets.add(sock);
       sock.on('close', () => rawSockets.delete(sock));
       sock.on('error', () => sock.destroy());
@@ -283,6 +291,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         sock.on('close', () => d.destroy());
         const t = new TLSSocket(d, { isServer: true, secureContext: context, ALPNProtocols: ['http/1.1'] });
         t.ja4 = getJa4(record);
+        t.ja4t = ja4t;
         t.fpRemoteAddress = sock.remoteAddress;
         t.on('error', () => t.destroy());
         server.emit('connection', t);
@@ -298,6 +307,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         listener.once('error', reject);
         listener.listen(port, host, () => {
           listener.removeListener('error', reject);
+          syn?.save(listener);
           const address = listener.address();
           const displayHost = host.includes(':') ? '[' + host + ']' : host;
           resolve({ port: address.port, url: (tls ? 'https' : 'http') + '://' + displayHost + ':' + address.port });
@@ -328,7 +338,7 @@ if (import.meta.main) {
   const geo = process.env.GEO_DB || process.env.IP_LISTS ? openGeo(process.env.GEO_DB?.split(',') ?? [], lists) : null;
   const p0f = process.env.P0F_SOCKET ? openP0f(process.env.P0F_SOCKET) : null;
   const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', ja4Header: process.env.JA4_HEADER || undefined, geo, p0f,
-    rateLimit: Number(process.env.RATE_LIMIT ?? 0), highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined });
+    rateLimit: Number(process.env.RATE_LIMIT ?? 0), highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined, ja4plus: process.env.JA4PLUS === '1' });
   // RETENTION_DAYS: events older than that are deleted at startup and every hour.
   const days = Number(process.env.RETENTION_DAYS ?? 0);
   if (days > 0) {

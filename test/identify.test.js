@@ -221,6 +221,15 @@ test('smart signals: virtual machine, developer tools, privacy settings, anti-de
       const { event } = await run({ ...structuredClone(fixture), checks });
       assert.deepEqual([event.developerTools, event.privacySettings, event.antiDetectBrowser], [null, null, null], JSON.stringify(checks));
     }
+    // Input counts are kept as sent and add nothing to the score; one missing, negative or fractional count drops them all.
+    const input = { moves: 41, clicks: 2, keys: 9, touches: 0, synthetic: 3 };
+    const typed = await run({ ...structuredClone(fixture), checks: { input: { ...input, key: 'a' } } });
+    assert.deepEqual(typed.event.behavior, input);
+    assert.deepEqual(typed.event.suspectScore, plain.event.suspectScore);
+    assert.equal(plain.event.behavior, null);
+    for (const bad of [{ ...input, keys: -1 }, { ...input, clicks: 1.5 }, { moves: 1 }, 'many']) {
+      assert.equal((await run({ ...structuredClone(fixture), checks: { input: bad } })).event.behavior, null, JSON.stringify(bad));
+    }
   } finally { store.close(); }
 });
 
