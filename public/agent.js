@@ -65,6 +65,75 @@ function phoneScreen() {
   return [Math.round(vv.width * vv.scale), devicePixelRatio];
 }
 
+// Checks for the server's smart signals, sent apart from the components (they would change the visitor's signals).
+// devtoolsMs: a console.table nobody renders takes 0 ms (measured on Edge 159, Firefox 159); open DevTools, or an automation
+// client listening to the console (Playwright on Edge and WebKit), take 2-5 ms. The fastest of five, so a busy moment does not
+// count. canvasNoise: pixels of a two-colour canvas read back changed (Brave 165 of 256, Firefox resistFingerprinting all of
+// them; 0 in Edge, Firefox and WebKit, private windows included).
+function devtoolsMs() {
+  const rows = Array.from({ length: 200 }, (_, i) => ({ a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i, i, j: i }));
+  let best = Infinity;
+  console.groupCollapsed('visitorprint');
+  for (let i = 0; i < 5; i++) {
+    const start = performance.now();
+    console.table(rows);
+    best = Math.min(best, performance.now() - start);
+  }
+  console.groupEnd();
+  return Math.round(best * 100) / 100;
+}
+
+function canvasNoise() {
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 16;
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    context.fillStyle = '#ff0000';
+    context.fillRect(0, 0, 16, 8);
+    context.fillStyle = '#0000ff';
+    context.fillRect(0, 8, 16, 8);
+    const data = context.getImageData(0, 0, 16, 16).data;
+    let changed = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const red = i < 512;
+      if (data[i] !== (red ? 255 : 0) || data[i + 1] !== 0 || data[i + 2] !== (red ? 0 : 255) || data[i + 3] !== 255) changed++;
+    }
+    return changed;
+  } catch {
+    return 256; // no canvas
+  }
+}
+
+// Browser APIs a page script replaced. A native method or getter prints `function [get ]name() { [native code] }`, has no
+// prototype of its own, sits on the prototype (not the instance), and a getter refuses an object that is not a real instance:
+// all of them in Edge 159, Brave 1.101, Firefox 159 and WebKit (measured). A JS override breaks one of these; one wrapped in a
+// Proxy prints no name. Unless it also patches Function.prototype.toString, which is then checked itself.
+const NATIVE = [['HTMLCanvasElement', 'toDataURL'], ['CanvasRenderingContext2D', 'getImageData'], ['WebGLRenderingContext', 'getParameter'],
+  ['WebGL2RenderingContext', 'getParameter'], ['AudioBuffer', 'getChannelData'], ['Navigator', 'hardwareConcurrency'], ['Navigator', 'userAgent'],
+  ['Navigator', 'platform'], ['Navigator', 'languages'], ['Navigator', 'webdriver'], ['Screen', 'width'], ['Screen', 'height'],
+  ['Date', 'getTimezoneOffset'], ['Intl.DateTimeFormat', 'resolvedOptions'], ['Function', 'toString']];
+function overridden() {
+  const toString = Function.prototype.toString;
+  const names = [];
+  for (const [typeName, name] of NATIVE) {
+    try {
+      const type = typeName.split('.').reduce((object, key) => object?.[key], globalThis);
+      if (!type) continue; // not in this browser (Playwright's WebKit on Windows has no AudioBuffer)
+      const descriptor = Object.getOwnPropertyDescriptor(type.prototype, name);
+      const fn = descriptor?.get ?? descriptor?.value;
+      let fake = typeof fn !== 'function' || !new RegExp('^function (get )?' + name + '\\(\\) \\{\\s*\\[native code\\]\\s*\\}$').test(toString.call(fn)) || Object.hasOwn(fn, 'prototype');
+      if (!fake && descriptor.get) {
+        try { descriptor.get.call(Object.create(type.prototype)); fake = true; } catch {}
+      }
+      const own = { Navigator: navigator, Screen: screen }[typeName];
+      if (fake || (own && Object.hasOwn(own, name))) names.push(typeName + '.' + name);
+    } catch {
+      names.push(typeName + '.' + name);
+    }
+  }
+  return names;
+}
+
 function lsGet() { try { return localStorage.getItem(KEY); } catch { return null; } }
 function lsSet(value) { try { localStorage.setItem(KEY, value); } catch {} }
 
@@ -79,10 +148,11 @@ export async function load({ endpoint = '', frame = null } = {}) {
       const phone = phoneScreen();
       if (phone) components.phoneScreen = { value: phone };
       const stored = [lsGet(), idbToken].filter(t => typeof t === 'string');
+      const checks = { devtoolsMs: devtoolsMs(), canvasNoise: canvasNoise(), overridden: overridden() };
       const res = await fetch(endpoint + '/identify', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ components, botd: botd.getComponents() ?? null, stored, incognito: isIncognito, url: location.href, linkedId, tag }),
+        body: JSON.stringify({ components, botd: botd.getComponents() ?? null, stored, incognito: isIncognito, url: location.href, linkedId, tag, checks }),
       });
       if (!res.ok) throw new Error('identify failed: HTTP ' + res.status);
       const { token, ...result } = await res.json();

@@ -57,6 +57,83 @@ export function checkTampering(input = {}) {
   return { result: reasons.length > 0, reasons };
 }
 
+// A tag (identify body, PUT /events/:id): a plain object up to 16 KB of JSON, else null.
+export function plainTag(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return null;
+  try { return JSON.stringify(value).length <= 16384 ? value : null; } catch { return null; }
+}
+
+// Velocity in Fingerprint's shape: counts over the last 5 minutes, hour and day, this event included
+// ({ intervals: { '5m', '1h', '24h' } }; {} when there is nothing to count: no IP, no linkedId, no country database).
+// ponytail: counts read at most VELOCITY_LIMIT earlier events per visitor, IP or linkedId; past that the 5 minutes and hour
+// count those and the day is left out (Fingerprint also leaves out what it stops counting).
+export const VELOCITY_LIMIT = 10000;
+async function velocity(store, current, now) {
+  const counts = await store.velocity({ ...current, now, limit: VELOCITY_LIMIT });
+  const intervals = (of, column, known = true) => {
+    if (!of || !known) return {};
+    const { '24h': day, ...rest } = of[column];
+    return { intervals: of.earlier >= VELOCITY_LIMIT ? rest : { ...rest, '24h': day } };
+  };
+  const { visitor, ip, linkedId } = counts;
+  return {
+    distinctIp: intervals(visitor, 'ip', visitor?.ip['24h'] > 0),
+    distinctLinkedId: intervals(visitor, 'linked_id', visitor?.linked_id['24h'] > 0),
+    distinctCountry: intervals(visitor, 'country', visitor?.country['24h'] > 0),
+    events: intervals(visitor, 'events'),
+    ipEvents: intervals(ip, 'events'),
+    distinctIpByLinkedId: intervals(linkedId, 'ip', linkedId?.ip['24h'] > 0),
+    distinctVisitorIdByLinkedId: intervals(linkedId, 'visitor_id'),
+  };
+}
+
+// Software and virtual GPUs: Chromium without a GPU renders WebGL with SwiftShader (measured on Edge 159 with --disable-gpu),
+// Linux VMs and containers with Mesa's llvmpipe/softpipe or virgl, Windows without a GPU driver with the Basic Render Driver.
+const VIRTUAL_GPU = /SwiftShader|llvmpipe|softpipe|virgl|VMware|VirtualBox|SVGA3D|Parallels|QEMU|Hyper-V|Microsoft Basic Render/i;
+
+// Fingerprint's suspect score: the weights of the signals that fired (docs.fingerprint.com/docs/suspect-score, web).
+const SUSPECT_WEIGHTS = [
+  [e => e.bot?.result === 'bad', 7], [e => e.incognito === true, 4], [e => e.vpn?.methods.timezoneMismatch === true, 3],
+  [e => e.vpn?.methods.publicVPN === true, 4], [e => e.vpn?.methods.relay === true, 4], [e => e.tampering?.result === true, 8],
+  [e => e.antiDetectBrowser?.result === true, 8], [e => e.virtualMachine?.result === true, 14], [e => e.developerTools?.result === true, 8],
+  [e => e.privacySettings?.result === true, 6], [e => e.ipBlocklist?.details.emailSpam === true, 14], [e => e.ipBlocklist?.details.attackSource === true, 13],
+  [e => e.tor?.result === true, 14], [e => e.proxy?.details?.proxyType === 'data_center', 14], [e => e.proxy?.details?.proxyType === 'residential', 6],
+  [e => e.highActivity?.result === true, 6],
+];
+export const suspectScore = event => SUSPECT_WEIGHTS.reduce((sum, [fired, weight]) => sum + (fired(event) ? weight : 0), 0);
+
+// Smart signals from the browser: its WebGL renderer, and the agent's checks (sent outside components, so they never change
+// the visitor's signals). null = cannot tell (no WebGL, an agent without checks).
+export function browserSignals(components, checks) {
+  checks = checks !== null && typeof checks === 'object' ? checks : {};
+  const gl = components?.webGlBasics?.value;
+  const apis = Array.isArray(checks.overridden) ? checks.overridden.filter(name => typeof name === 'string' && /^[\w.]{1,64}$/.test(name)).slice(0, 32) : null;
+  return {
+    virtualMachine: gl !== null && typeof gl === 'object' ? { result: VIRTUAL_GPU.test(gl.rendererUnmasked + ' ' + gl.renderer) } : null,
+    // A console.table that takes a millisecond is being rendered: DevTools are open, or an automation client listens to the
+    // console (Playwright on Chromium and WebKit). 0 ms without either (measured on Edge 159 and Firefox 159).
+    developerTools: Number.isFinite(checks.devtoolsMs) ? { result: checks.devtoolsMs >= 1 } : null,
+    // A drawn canvas read back with other pixels: Brave Shields, Firefox resistFingerprinting (measured), Safari's advanced
+    // fingerprinting protection; or no canvas at all.
+    privacySettings: Number.isInteger(checks.canvasNoise) && checks.canvasNoise >= 0 ? { result: checks.canvasNoise > 0 } : null,
+    // Browser APIs a script replaced (see the agent): spoofing extensions, stealth plugins, anti-detect browsers patched in JS.
+    // ponytail: browsers patched in their engine pass; Fingerprint adds a model trained on its traffic.
+    antiDetectBrowser: apis ? { result: apis.length > 0, apis } : null,
+  };
+}
+// Smart signals from the IP's lists and databases (see openGeo). Anonymous-IP flags: public_proxy counts as a data center
+// proxy, residential_proxy as a residential one.
+export function ipSignals(ipInfo) {
+  const anonymous = ipInfo?.anonymous ?? null;
+  const blocklist = ipInfo?.blocklist ?? null;
+  const proxyType = anonymous?.includes('public_proxy') ? 'data_center' : anonymous?.includes('residential_proxy') ? 'residential' : null;
+  return {
+    tor: anonymous ? { result: anonymous.includes('tor_exit_node') } : null,
+    proxy: anonymous ? { result: proxyType !== null, ...(proxyType && { details: { proxyType } }) } : null,
+    ipBlocklist: blocklist ? { result: blocklist.length > 0, details: { emailSpam: blocklist.includes('email_spam'), attackSource: blocklist.includes('attack_source') } } : null,
+  };
+}
+
 // Calls for one IP prefix run one after another: two first visits of a browser arriving together (two tabs, a page calling
 // get() twice) must not both look up before either saves, which awaiting the store would otherwise allow. The queue covers
 // one process; a store with locked() (Postgres) extends it across processes, and the queue keeps waiting calls from each
@@ -73,7 +150,8 @@ export function identify(options) {
 }
 
 // The store may be synchronous (SQLite) or return promises (Postgres); every call is awaited.
-async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30 }) {
+// highActivity: more events of the visitor in 24 hours than this flags it (Fingerprint flags its customer's top 2%); 0 = off.
+async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, highActivity = 100 }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
   const signals = signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
   const prefix = ipPrefix(ip);
@@ -121,10 +199,9 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     }
   }
   const bot = detectBot(body.botd);
-  let tag = null;
-  if (body.tag !== null && typeof body.tag === 'object' && !Array.isArray(body.tag) && (Object.getPrototypeOf(body.tag) === Object.prototype || Object.getPrototypeOf(body.tag) === null)) {
-    try { if (JSON.stringify(body.tag).length <= 16384) tag = body.tag; } catch {}
-  }
+  const linkedId = typeof body.linkedId === 'string' ? body.linkedId.slice(0, 256) : null;
+  const counts = await velocity(store, { visitorId, ip, country: ipInfo?.country ?? null, linkedId }, now);
+  const daily = counts.events.intervals['24h'] ?? VELOCITY_LIMIT + 1;
   const event = {
     requestId: now + '.' + randomBytes(6).toString('base64url'),
     visitorId,
@@ -143,12 +220,18 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     incognito: typeof body.incognito === 'boolean' ? body.incognito : null,
     userAgent: userAgent ?? null,
     url: typeof body.url === 'string' ? body.url.slice(0, 2048) : null,
-    linkedId: typeof body.linkedId === 'string' ? body.linkedId.slice(0, 256) : null,
-    tag,
+    linkedId,
+    tag: plainTag(body.tag),
     bot,
     tampering: checkTampering({ components: body.components, botd: body.botd, userAgent, ja4, http2, bot }),
+    ...browserSignals(body.components, body.checks),
+    ...ipSignals(ipInfo),
+    velocity: counts,
+    highActivity: highActivity > 0 ? (daily > highActivity ? { result: true, dailyRequests: daily } : { result: false }) : null,
+    suspectScore: null,
     signals,
   };
+  event.suspectScore = { result: suspectScore(event) };
   await store.saveEvent(event);
   return { event, visitorToken: signToken(visitorId, tokenSecret) };
 }

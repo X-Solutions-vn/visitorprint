@@ -3,6 +3,7 @@ import { BlockList, connect, isIP, isIPv4 } from 'node:net';
 import { Reader } from 'mmdb-lib';
 
 const ANONYMOUS = ['anonymous_vpn', 'hosting_provider', 'public_proxy', 'residential_proxy', 'tor_exit_node'];
+const BLOCKLIST = ['email_spam', 'attack_source'];
 
 // One address or CIDR per line; text after a comma or # is ignored (Apple's relay CSV adds country, region, city).
 // Bad lines are skipped; a file without one address is the wrong file.
@@ -24,17 +25,19 @@ function readList(file) {
 
 // MaxMind-format databases (GeoLite2-ASN, GeoLite2-Country or -City, GeoIP2-Anonymous-IP) merged into one record per IP,
 // plus free IP lists { flag: file }: flags such as anonymous_vpn, hosting_provider or tor_exit_node join `anonymous`;
-// `relay` (iCloud Private Relay egress ranges) sets `relay`. anonymous / relay are null when nothing could tell.
+// `relay` (iCloud Private Relay egress ranges) sets `relay`; email_spam and attack_source join `blocklist` (present only
+// when such a list is loaded). anonymous / relay are null when nothing could tell.
 // Returns null for bad input, and when no database knows the address and no list is loaded.
 // ponytail: lists are read at startup; restart after refreshing the files.
 export function openGeo(files = [], lists = {}) {
   const readers = files.map(file => new Reader(readFileSync(file)));
   const blocks = Object.entries(lists).map(([flag, file]) => {
-    if (flag !== 'relay' && !ANONYMOUS.includes(flag)) throw new Error('unknown IP list flag: ' + flag);
+    if (flag !== 'relay' && !ANONYMOUS.includes(flag) && !BLOCKLIST.includes(flag)) throw new Error('unknown IP list flag: ' + flag);
     return [flag, readList(file)];
   });
   const hasRelay = Object.hasOwn(lists, 'relay');
-  const hasAnonymous = blocks.length > Number(hasRelay) || readers.some(reader => /Anonymous-IP/i.test(reader.metadata.databaseType));
+  const hasBlocklist = BLOCKLIST.some(flag => Object.hasOwn(lists, flag));
+  const hasAnonymous = ANONYMOUS.some(flag => Object.hasOwn(lists, flag)) || readers.some(reader => /Anonymous-IP/i.test(reader.metadata.databaseType));
   return ip => {
     try {
       const family = isIP(ip);
@@ -46,8 +49,9 @@ export function openGeo(files = [], lists = {}) {
         asn: record.autonomous_system_number ?? null,
         asnOrg: record.autonomous_system_organization ?? null,
         country: record.country?.iso_code ?? null,
-        anonymous: hasAnonymous ? [...new Set([...ANONYMOUS.filter(flag => record['is_' + flag] === true), ...listed.filter(flag => flag !== 'relay')])] : null,
+        anonymous: hasAnonymous ? [...new Set([...ANONYMOUS.filter(flag => record['is_' + flag] === true), ...listed.filter(flag => ANONYMOUS.includes(flag))])] : null,
         relay: hasRelay ? listed.includes('relay') : null,
+        ...(hasBlocklist && { blocklist: listed.filter(flag => BLOCKLIST.includes(flag)) }),
       };
     } catch {
       return null;

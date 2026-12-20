@@ -124,3 +124,82 @@ test('JA4 only from the header named in ja4Header; behind a proxy without one, n
   const res = await call(plainUrl + '/identify', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.23', 'x-ja4': 't13d1516h2_8daaf6152771_cca3cc876f32', 'cf-ja4': 't13d1516h2_8daaf6152771_cca3cc876f32' }, data: JSON.stringify(fixture) });
   assert.equal(store.getEvent(JSON.parse(res.body).requestId).ja4, null);
 });
+
+test('Server API: update an event, search events, delete a visitor', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: 1 });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  const auth = { 'auth-api-key': apiKey };
+  const api = async (path, method = 'GET', data) => {
+    const res = await call(url + path, { method, headers: { ...auth, 'content-type': 'application/json' }, data: data === undefined ? undefined : typeof data === 'string' ? data : JSON.stringify(data) });
+    return { status: res.status, json: JSON.parse(res.body) };
+  };
+  const identifyFrom = async (ip, extra = {}, headers = {}) => {
+    const res = await call(url + '/identify', { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': fixture.botd.userAgent.value, 'x-forwarded-for': ip, ...headers }, data: JSON.stringify({ ...fixture, ...extra }) });
+    return { ...JSON.parse(res.body), cookie: res.headers['set-cookie']?.[0].split(';')[0] };
+  };
+  const a = await identifyFrom('198.51.100.7', { linkedId: 'order-1' });
+  const b = await identifyFrom('203.0.113.9', { checks: { devtoolsMs: 0, canvasNoise: 0, overridden: ['Navigator.platform'] } });
+  const c = await identifyFrom('2001:db8::5');
+
+  // PUT /events/:id
+  for (const [method, path] of [['PUT', '/events/' + a.requestId], ['DELETE', '/visitors/' + a.visitorId], ['GET', '/events/search?limit=1']])
+    assert.equal((await call(url + path, { method, data: '{}' })).status, 403, method + ' ' + path);
+  assert.deepEqual(await api('/events/' + a.requestId, 'PUT', { linkedId: 'order-2', tag: { note: 'chargeback' }, suspect: true }), { status: 200, json: {} });
+  const updated = store.getEvent(a.requestId);
+  assert.deepEqual([updated.linkedId, updated.tag, updated.suspect], ['order-2', { note: 'chargeback' }, true]);
+  for (const bad of ['{', '[]', '{}', { linkedId: 5 }, { suspect: 'yes' }, { tag: [1] }, { other: 1 }, { linkedId: 'x'.repeat(257) }])
+    assert.deepEqual(await api('/events/' + a.requestId, 'PUT', bad), { status: 400, json: { error: 'invalid_request', message: 'request body is not valid' } }, JSON.stringify(bad));
+  assert.deepEqual(await api('/events/missing', 'PUT', { suspect: true }), { status: 404, json: { error: 'not_found' } });
+  store.saveEvent({ ...store.getEvent(c.requestId), requestId: 'old', timestamp: Date.now() - 11 * 86400000 });
+  assert.equal((await api('/events/old', 'PUT', { suspect: true })).status, 404, 'older than 10 days');
+  assert.equal((await call(url + '/events/' + a.requestId, { method: 'PUT', headers: auth, data: JSON.stringify({ tag: { x: 'y'.repeat(40000) } }) })).status, 413);
+
+  // GET /events/search
+  const ids = r => r.json.events.map(e => e.requestId);
+  assert.deepEqual(ids(await api('/events/search?limit=10')), [c.requestId, b.requestId, a.requestId], 'last 7 days, newest first');
+  assert.deepEqual(ids(await api('/events/search?limit=10&start=0')), [c.requestId, b.requestId, a.requestId, 'old']);
+  assert.deepEqual(ids(await api('/events/search?limit=10&reverse=true')), [a.requestId, b.requestId, c.requestId]);
+  assert.deepEqual(ids(await api('/events/search?limit=10&visitor_id=' + a.visitorId + '&linked_id=order-2')), [a.requestId]);
+  assert.deepEqual(ids(await api('/events/search?limit=10&suspect=true')), [a.requestId]);
+  assert.deepEqual(ids(await api('/events/search?limit=10&suspect=false')), [], 'events never marked are left out');
+  assert.deepEqual(ids(await api('/events/search?limit=10&anti_detect_browser=true')), [b.requestId]);
+  assert.deepEqual(ids(await api('/events/search?limit=10&developer_tools=false')), [b.requestId]);
+  assert.deepEqual(ids(await api('/events/search?limit=10&bot=bad&min_suspect_score=15')), [b.requestId], 'bot 7 + anti-detect 8');
+  assert.deepEqual(ids(await api('/events/search?limit=10&ip_address=203.0.113.0/24')), [b.requestId]);
+  assert.deepEqual(ids(await api('/events/search?limit=10&ip_address=2001:db8::/32')), [c.requestId]);
+  const first = await api('/events/search?limit=2');
+  assert.deepEqual([ids(first), typeof first.json.paginationKey], [[c.requestId, b.requestId], 'string']);
+  const second = await api('/events/search?limit=2&pagination_key=' + first.json.paginationKey);
+  assert.deepEqual([ids(second), second.json.paginationKey], [[a.requestId], undefined]);
+  for (const [query, message] of [['', 'invalid limit'], ['limit=0', 'invalid limit'], ['limit=x', 'invalid limit'], ['limit=1&bot=maybe', 'invalid bot type'],
+    ['limit=1&ip_address=203.0.113.9', 'invalid ip address'], ['limit=1&ip_address=1.2.3.0/33', 'invalid ip address'], ['limit=1&reverse=yes', 'invalid reverse param'],
+    ['limit=1&start=-5', 'invalid start time'], ['limit=1&end=soon', 'invalid end time'], ['limit=1&visitor_id=a%20b', 'invalid visitor id'],
+    ['limit=1&linked_id=' + 'x'.repeat(257), "linked_id can't be greater than 256 characters long"], ['limit=1&pagination_key=abc', 'invalid pagination key'], ['limit=1&vpn=1', 'invalid vpn']])
+    assert.deepEqual(await api('/events/search?' + query), { status: 400, json: { error: 'invalid_request', message } }, query);
+
+  // DELETE /visitors/:id: the browser's token no longer finds it, so it gets a new visitorId.
+  assert.deepEqual(await api('/visitors/' + a.visitorId, 'DELETE'), { status: 200, json: {} });
+  assert.deepEqual(await api('/visitors/' + a.visitorId, 'DELETE'), { status: 404, json: { error: 'not_found' } });
+  assert.deepEqual((await api('/visitors/' + a.visitorId)).json.visits, []);
+  assert.equal((await api('/events/' + a.requestId)).status, 404);
+  const again = await identifyFrom('198.51.100.7', {}, { cookie: a.cookie });
+  assert.notEqual(again.visitorId, a.visitorId);
+  assert.equal((await api('/events/' + b.requestId)).status, 200, 'other visitors stay');
+  assert.equal((await api('/events/' + a.requestId, 'POST')).status, 404);
+});
+
+test('rate limit: identify calls per IP per minute', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: 1, rateLimit: 2 });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  const post = ip => call(url + '/identify', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': ip }, data: JSON.stringify(fixture) });
+  const statuses = [];
+  for (const ip of ['192.0.2.1', '192.0.2.1', '192.0.2.1', '192.0.2.2']) statuses.push((await post(ip)).status);
+  assert.deepEqual(statuses, [200, 200, 429, 200]);
+  const limited = await post('192.0.2.1');
+  assert.deepEqual([JSON.parse(limited.body), limited.headers['retry-after']], [{ error: 'too_many_requests' }, '60']);
+  assert.equal((await call(url + '/events/search?limit=1', { headers: { 'auth-api-key': apiKey } })).status, 200, 'the Server API is not limited');
+});

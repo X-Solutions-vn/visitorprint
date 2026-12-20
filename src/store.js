@@ -5,17 +5,14 @@ import { matchKeys } from './match.js';
 
 // One table and one set of queries for SQLite (the default: one file, synchronous calls) and Postgres (several server
 // processes can share it; its calls return promises, which identify() and the server await). Written with $n placeholders;
-// SQLite gets ?n.
-// ponytail: no migrations. A table created before wide_key and heavy_key fails to open (no column wide_key) until
-// `ALTER TABLE events ADD COLUMN wide_key TEXT` and the same for heavy_key; its older events are then candidates only on
-// their own /24 until they age out.
-const schema = id =>
-  `CREATE TABLE IF NOT EXISTS events (id ${id}, request_id TEXT NOT NULL UNIQUE, visitor_id TEXT NOT NULL, ts BIGINT NOT NULL, ip_prefix TEXT, ja4 TEXT, asn BIGINT, wide_key TEXT, heavy_key TEXT, data TEXT NOT NULL);` +
-  'CREATE INDEX IF NOT EXISTS events_visitor_ts ON events (visitor_id, ts);' +
-  'CREATE INDEX IF NOT EXISTS events_ip_prefix_ts ON events (ip_prefix, ts);' +
-  'CREATE INDEX IF NOT EXISTS events_ja4_ts ON events (ja4, ts);' +
-  'CREATE INDEX IF NOT EXISTS events_asn_ts ON events (asn, ts);' +
-  'CREATE INDEX IF NOT EXISTS events_wide_key_ts ON events (wide_key, ts)';
+// SQLite gets ?n. Opening a table from an older version adds the columns it lacks.
+// ponytail: no backfill. Older events keep those columns empty: they are candidates only on their own /24 (wide_key,
+// heavy_key) and count in velocity and search only by visitor and time (ip, linked_id, country), until they age out.
+const TABLE = id => `CREATE TABLE IF NOT EXISTS events (id ${id}, request_id TEXT NOT NULL UNIQUE, visitor_id TEXT NOT NULL, ts BIGINT NOT NULL, ip_prefix TEXT, ja4 TEXT, asn BIGINT, data TEXT NOT NULL);`;
+const COLUMNS = ['wide_key TEXT', 'heavy_key TEXT', 'ip TEXT', 'linked_id TEXT', 'country TEXT'];
+const addColumns = (have, ifNotExists = '') => COLUMNS.filter(column => !have.includes(column.split(' ')[0])).map(column => `ALTER TABLE events ADD COLUMN ${ifNotExists}${column};`).join('');
+const INDEXES = ['visitor_id', 'ip_prefix', 'ja4', 'asn', 'wide_key', 'ip', 'linked_id'].map(column => `CREATE INDEX IF NOT EXISTS events_${column}_ts ON events (${column}, ts);`).join('') +
+  'CREATE INDEX IF NOT EXISTS events_ts ON events (ts)';
 
 // Latest perVisitor ($5) in-filter events per visitor, at most limit ($6) rows. Visitors with an event sharing every heavy
 // signal of the visit ($7, see matchKeys) rank first, then those seen on the same /24, the same ASN, the same JA4, then the
@@ -31,18 +28,38 @@ const candidatesSql = withWideKey =>
   ' WHERE rn <= $5 ORDER BY best DESC, ts DESC, id DESC LIMIT $6';
 
 const SQL = {
-  insert: 'INSERT INTO events (request_id, visitor_id, ts, ip_prefix, ja4, asn, wide_key, heavy_key, data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+  insert: 'INSERT INTO events (request_id, visitor_id, ts, ip_prefix, ja4, asn, wide_key, heavy_key, ip, linked_id, country, data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)',
   event: 'SELECT data FROM events WHERE request_id = $1',
   visitor: 'SELECT 1 FROM events WHERE visitor_id = $1 LIMIT 1',
   candidates: candidatesSql(false),
   wideCandidates: candidatesSql(true),
   visits: 'SELECT data FROM events WHERE visitor_id = $1 ORDER BY ts DESC, id DESC LIMIT $2',
+  update: 'UPDATE events SET linked_id = $2, data = $3 WHERE request_id = $1',
+  deleteVisitor: 'DELETE FROM events WHERE visitor_id = $1',
+  deleteBefore: 'DELETE FROM events WHERE ts < $1',
 };
 
+// Velocity of an event about to be saved at `now`: for its visitor, IP and linkedId (the key column), the events and the
+// distinct values of other columns in the last 5 minutes ($5), hour ($6) and day ($2), over the newest `limit` ($4) earlier
+// events and this one ($3 and $7…), counted by the database: a busy IP (a carrier's NAT) returns one row, not its events.
+const VELOCITY = { visitor: ['visitor_id', ['ip', 'country', 'linked_id']], ip: ['ip', []], linkedId: ['linked_id', ['ip', 'visitor_id']] };
+const WINDOWS = [['5m', 'ts > $5'], ['1h', 'ts > $6'], ['24h', null]];
+for (const [name, [key, columns]] of Object.entries(VELOCITY)) {
+  const counts = WINDOWS.flatMap(([window, inside]) => ['events', ...columns].map(column => column === 'events'
+    ? `COUNT(${inside ? `CASE WHEN ${inside} THEN 1 END` : '*'}) "events ${window}"`
+    : `COUNT(DISTINCT ${inside ? `CASE WHEN ${inside} THEN ${column} END` : column}) "${column} ${window}"`));
+  SQL['velocity_' + name] = `SELECT COUNT(*) - 1 "earlier", ${counts.join(', ')} FROM (` +
+    `SELECT * FROM (SELECT ${['ts', ...columns].join(', ')} FROM events WHERE ${key} = $1 AND ts > $2 AND ts <= $3 ORDER BY ts DESC, id DESC LIMIT $4) a` +
+    ` UNION ALL SELECT ${['CAST($3 AS BIGINT)', ...columns.map((_, i) => `CAST($${7 + i} AS TEXT)`)].join(', ')}) b`;
+}
+
+// Text columns from event data: Postgres refuses NUL in TEXT (a linkedId may hold one), so both stores drop it there; the
+// event's JSON keeps it.
+const column = value => typeof value === 'string' ? value.replaceAll('\0', '') : null;
 // The ja4 column holds the resumption-stable form so candidate lookup survives session resumption.
 const eventRow = e => {
   const { wideKey, heavyKey } = matchKeys(e.signals);
-  return [e.requestId, e.visitorId, e.timestamp, e.ipPrefix ?? null, ja4Stable(e.ja4 ?? null), e.ipInfo?.asn ?? null, wideKey, heavyKey, JSON.stringify(e)];
+  return [e.requestId, e.visitorId, e.timestamp, e.ipPrefix ?? null, ja4Stable(e.ja4 ?? null), e.ipInfo?.asn ?? null, wideKey, heavyKey, column(e.ip), column(e.linkedId), column(e.ipInfo?.country), JSON.stringify(e)];
 };
 // [query name, arguments], or null when there is no network to look up by.
 const candidateQuery = ({ ipPrefix = null, ja4 = null, asn = null, since, limit = 500, perVisitor = 1, heavyKey = null, wideKey = null }) => {
@@ -53,17 +70,73 @@ const candidateQuery = ({ ipPrefix = null, ja4 = null, asn = null, since, limit 
 const toEvent = rows => rows.length ? JSON.parse(rows[0].data) : null;
 const toCandidates = rows => rows.map(row => ({ visitorId: row.visitor_id, signals: JSON.parse(row.data).signals }));
 const toEvents = rows => rows.map(row => JSON.parse(row.data));
+// [query name, arguments] for the visitor, the IP and the linkedId; null for a missing one.
+const velocityQueries = ({ visitorId, ip = null, country = null, linkedId = null, now, limit }) => {
+  const current = { visitor_id: visitorId, ip: column(ip), country: column(country), linked_id: column(linkedId) };
+  return Object.entries(VELOCITY).map(([name, [key, columns]]) => current[key] == null ? null :
+    ['velocity_' + name, [current[key], now - 86400000, now, limit, now - 300000, now - 3600000, ...columns.map(c => current[c])]]);
+};
+// { visitor, ip, linkedId }: each { earlier, events: { '5m', '1h', '24h' }, <column>: { … } } or null (Postgres counts are strings).
+const toVelocity = rows => Object.fromEntries(Object.entries(VELOCITY).map(([name, [, columns]], i) => [name, rows[i] ? {
+  earlier: Number(rows[i].earlier),
+  ...Object.fromEntries(['events', ...columns].map(c => [c, Object.fromEntries(WINDOWS.map(([w]) => [w, Number(rows[i][c + ' ' + w])]))])),
+} : null]));
+
+// Events with start < ts < end of one visitor or linkedId, newest first (oldest first with reverse), after the cursor [ts, id].
+function searchQuery({ start = -1, end = Number.MAX_SAFE_INTEGER, visitorId = null, linkedId = null, reverse = false, after = null }, limit) {
+  const args = [start, end];
+  const where = ['ts > $1', 'ts < $2'];
+  if (visitorId !== null) where.push('visitor_id = $' + args.push(visitorId));
+  if (linkedId !== null) where.push('linked_id = $' + args.push(column(linkedId)));
+  const [op, order] = reverse ? ['>', 'ASC'] : ['<', 'DESC'];
+  if (after) where.push(`(ts ${op} $${args.push(after[0])} OR (ts = $${args.length} AND id ${op} $${args.push(after[1])}))`);
+  return [`SELECT id, ts, data FROM events WHERE ${where.join(' AND ')} ORDER BY ts ${order}, id ${order} LIMIT $${args.push(limit)}`, args];
+}
+
+// At most limit events for which match(event) holds, and the cursor [ts, id] to continue after when more may follow. Time,
+// visitor and linkedId go through indexes; match runs on the events, at most maxScan per call, so a rare filter over a long
+// window answers with fewer events and a cursor instead of holding the server (SQLite blocks it while it reads).
+async function searchEvents(all, { limit, match = null, maxScan = 5000, ...range }) {
+  const events = [];
+  let { after = null } = range;
+  for (let scanned = 0; scanned < maxScan;) {
+    const batch = Math.min(match ? Math.max(limit, 200) : limit, maxScan - scanned);
+    const rows = await all(...searchQuery({ ...range, after }, batch));
+    for (const row of rows) {
+      after = [Number(row.ts), Number(row.id)];
+      const event = JSON.parse(row.data);
+      if ((!match || match(event)) && events.push(event) === limit) return { events, next: after };
+    }
+    if (rows.length < batch) return { events, next: null };
+    scanned += rows.length;
+  }
+  return { events, next: after };
+}
+
+// PUT /events/:id: { linkedId?, tag?, suspect? } (checked by the server) merged into a stored event; null when there is none.
+const updated = (event, change) => event && Object.assign(event, change);
 
 export function openStore(file) {
   const db = new DatabaseSync(file);
-  db.exec(schema('INTEGER PRIMARY KEY'));
-  const q = Object.fromEntries(Object.entries(SQL).map(([name, sql]) => [name, db.prepare(sql.replace(/\$(\d+)/g, '?$1'))]));
+  db.exec(TABLE('INTEGER PRIMARY KEY'));
+  db.exec(addColumns(db.prepare('PRAGMA table_info(events)').all().map(column => column.name)) + INDEXES);
+  const prepare = sql => db.prepare(sql.replace(/\$(\d+)/g, '?$1'));
+  const q = Object.fromEntries(Object.entries(SQL).map(([name, sql]) => [name, prepare(sql)]));
   return {
     saveEvent(e) { q.insert.run(...eventRow(e)); },
     getEvent(requestId) { return toEvent(q.event.all(requestId)); },
     visitorExists(visitorId) { return q.visitor.all(visitorId).length > 0; },
     candidates(o) { const query = candidateQuery(o); return query ? toCandidates(q[query[0]].all(...query[1])) : []; },
     visits(visitorId, { limit = 50 } = {}) { return toEvents(q.visits.all(visitorId, limit)); },
+    velocity(o) { return toVelocity(velocityQueries(o).map(query => query && q[query[0]].get(...query[1]))); },
+    search(o) { return searchEvents((sql, args) => prepare(sql).all(...args), o); },
+    updateEvent(requestId, change) {
+      const event = updated(toEvent(q.event.all(requestId)), change);
+      if (event) q.update.run(requestId, column(event.linkedId), JSON.stringify(event));
+      return event;
+    },
+    deleteVisitor(visitorId) { return Number(q.deleteVisitor.run(visitorId).changes); },
+    deleteBefore(ts) { return Number(q.deleteBefore.run(ts).changes); },
     close() { db.close(); },
   };
 }
@@ -82,37 +155,50 @@ export async function openPgStore(url) {
       async visitorExists(visitorId) { return (await q(SQL.visitor, [visitorId])).length > 0; },
       async candidates(o) { const query = candidateQuery(o); return query ? toCandidates(await q(SQL[query[0]], query[1])) : []; },
       async visits(visitorId, { limit = 50 } = {}) { return toEvents(await q(SQL.visits, [visitorId, limit])); },
+      async velocity(o) { return toVelocity(await Promise.all(velocityQueries(o).map(async query => query && (await q(SQL[query[0]], query[1]))[0]))); },
+      search(o) { return searchEvents(q, o); },
+      async updateEvent(requestId, change) {
+        const event = updated(toEvent(await q(SQL.event, [requestId])), change);
+        if (event) await q(SQL.update, [requestId, column(event.linkedId), JSON.stringify(event)]);
+        return event;
+      },
+      async deleteVisitor(visitorId) { return (await db.query(SQL.deleteVisitor, [visitorId])).rowCount; },
+      async deleteBefore(ts) { return (await db.query(SQL.deleteBefore, [ts])).rowCount; },
     };
   };
   // Processes starting together would race to create the table. The lock is held until this multi-statement query, one
-  // implicit transaction, ends.
-  await pool.query('SELECT pg_advisory_xact_lock(4206950124);' + schema('BIGSERIAL PRIMARY KEY'));
+  // implicit transaction, ends. Columns are added only when missing: ALTER TABLE waits for every query on the table.
+  const have = (await pool.query("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'events'")).rows.map(row => row.column_name);
+  await pool.query('SELECT pg_advisory_xact_lock(4206950124);' + TABLE('BIGSERIAL PRIMARY KEY') + addColumns(have, 'IF NOT EXISTS ') + INDEXES);
+  // Runs fn with the store on one connection holding a lock for key until fn ends, so identify() calls for one IP prefix
+  // run one at a time across server processes. Their own queries use that connection: waiting for a second one from
+  // the pool could deadlock once every connection holds a lock. Released at COMMIT, after the saved event is visible.
+  const locked = async (key, fn) => {
+    const client = await pool.connect();
+    let broken;
+    // A checked-out connection's errors are ours to handle (unhandled they crash the process); a broken one is discarded.
+    const onError = error => { broken = error; };
+    client.on('error', onError);
+    try {
+      // Read committed: each query sees what the lock's previous holder committed, whatever the database's default level.
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      await client.query('SELECT pg_advisory_xact_lock(4206950, hashtext($1))', [String(key)]);
+      const result = await fn(on(client));
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(e => { broken = e; });
+      throw error;
+    } finally {
+      client.removeListener('error', onError);
+      client.release(broken);
+    }
+  };
   return {
     ...on(pool),
-    // Runs fn with the store on one connection holding a lock for key until fn ends, so identify() calls for one IP prefix
-    // run one at a time across server processes. Their own queries use that connection: waiting for a second one from
-    // the pool could deadlock once every connection holds a lock. Released at COMMIT, after the saved event is visible.
-    async locked(key, fn) {
-      const client = await pool.connect();
-      let broken;
-      // A checked-out connection's errors are ours to handle (unhandled they crash the process); a broken one is discarded.
-      const onError = error => { broken = error; };
-      client.on('error', onError);
-      try {
-        // Read committed: each query sees what the lock's previous holder committed, whatever the database's default level.
-        await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-        await client.query('SELECT pg_advisory_xact_lock(4206950, hashtext($1))', [String(key)]);
-        const result = await fn(on(client));
-        await client.query('COMMIT');
-        return result;
-      } catch (error) {
-        await client.query('ROLLBACK').catch(e => { broken = e; });
-        throw error;
-      } finally {
-        client.removeListener('error', onError);
-        client.release(broken);
-      }
-    },
+    locked,
+    // Read, change, write: one update of an event at a time across processes.
+    updateEvent: (requestId, change) => locked('event ' + requestId, s => s.updateEvent(requestId, change)),
     close: () => pool.end(),
   };
 }

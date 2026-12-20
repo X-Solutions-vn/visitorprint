@@ -1,5 +1,5 @@
 import { createServer as createHttpServer } from 'node:http';
-import { createServer as createNetServer } from 'node:net';
+import { createServer as createNetServer, BlockList, isIP } from 'node:net';
 import { TLSSocket, createSecureContext } from 'node:tls';
 import { Duplex } from 'node:stream';
 import { timingSafeEqual } from 'node:crypto';
@@ -8,18 +8,113 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
 import { openStore, openPgStore } from './store.js';
-import { identify } from './identify.js';
+import { identify, plainTag } from './identify.js';
 import { ja4 as getJa4 } from './ja4.js';
 import { seal, signWebhook } from './seal.js';
 import { openGeo, openP0f } from './network.js';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const require = createRequire(import.meta.url);
+const DAY = 86400000;
+
+// GET /events/search query → store.search() options, or the message of Fingerprint's 400 (Server API v3).
+// ponytail: limit is capped at 100 per page; bot=good finds nothing (no list of good bots).
+const BOOLEAN_FILTERS = {
+  vpn: e => e.vpn?.result, virtual_machine: e => e.virtualMachine?.result, tampering: e => e.tampering?.result,
+  anti_detect_browser: e => e.antiDetectBrowser?.result, incognito: e => e.incognito, privacy_settings: e => e.privacySettings?.result,
+  ip_blocklist: e => e.ipBlocklist?.result, datacenter: e => e.ipInfo?.anonymous?.includes('hosting_provider'),
+  developer_tools: e => e.developerTools?.result, proxy: e => e.proxy?.result, suspect: e => e.suspect,
+};
+const BOTS = { all: 'bad', good: 'good', bad: 'bad', none: 'notDetected' };
+export function searchOptions(params, now = Date.now()) {
+  const get = name => params.get(name);
+  const integer = value => /^\d{1,15}$/.test(value ?? '') ? Number(value) : null;
+  const limit = integer(get('limit'));
+  if (!limit) return 'invalid limit';
+  const options = { limit: Math.min(limit, 100), reverse: false };
+  if (get('reverse') !== null) {
+    if (!['true', 'false'].includes(get('reverse'))) return 'invalid reverse param';
+    options.reverse = get('reverse') === 'true';
+  }
+  for (const [name, key] of [['start', 'start'], ['end', 'end']]) {
+    if (get(name) === null) continue;
+    if (integer(get(name)) === null) return 'invalid ' + name + ' time';
+    options[key] = integer(get(name));
+  }
+  if (options.start === undefined && options.end === undefined) options.start = now - 7 * DAY;
+  if (get('visitor_id') !== null) {
+    if (!/^[\w.-]{1,64}$/.test(get('visitor_id'))) return 'invalid visitor id';
+    options.visitorId = get('visitor_id');
+  }
+  if (get('linked_id') !== null) {
+    if (get('linked_id').length > 256) return "linked_id can't be greater than 256 characters long";
+    options.linkedId = get('linked_id');
+  }
+  const tests = [];
+  if (get('ip_address') !== null) {
+    // CIDR only, as Fingerprint; IPv4 events from a dual-stack socket are stored as ::ffff:a.b.c.d.
+    const [address, bits] = get('ip_address').split('/');
+    const family = 'ipv' + isIP(address);
+    const range = new BlockList();
+    try { range.addSubnet(address, Number(bits || NaN), family); } catch { return 'invalid ip address'; }
+    tests.push(e => { const ip = String(e.ip).replace(/^::ffff:(?=\d+\.)/i, ''); return 'ipv' + isIP(ip) === family && range.check(ip, family); });
+  }
+  if (get('bot') !== null) {
+    if (!BOTS[get('bot')]) return 'invalid bot type';
+    tests.push(e => e.bot?.result === BOTS[get('bot')]);
+  }
+  for (const [name, value] of Object.entries(BOOLEAN_FILTERS)) {
+    if (get(name) === null) continue;
+    if (!['true', 'false'].includes(get(name))) return 'invalid ' + name;
+    const want = get(name) === 'true';
+    tests.push(e => value(e) === want); // events without the signal are left out
+  }
+  if (get('min_suspect_score') !== null) {
+    const min = integer(get('min_suspect_score'));
+    if (min === null) return 'invalid min_suspect_score';
+    tests.push(e => (e.suspectScore?.result ?? -1) >= min);
+  }
+  if (get('pagination_key') !== null) {
+    const [ts, id] = get('pagination_key').split('.').map(integer);
+    if (ts === null || id === null || id === undefined) return 'invalid pagination key';
+    options.after = [ts, id];
+  }
+  if (tests.length) options.match = e => tests.every(test => test(e));
+  return options;
+}
+
+// Per IP: at most `limit` identify calls per window. In memory, per process.
+// ponytail: fixed window, one Map; several processes each allow the limit. Move it to the edge (or Redis) when scaled out.
+function rateLimiter(limit, windowMs = 60000) {
+  const hits = new Map();
+  let windowStart = 0;
+  return (ip, now = Date.now()) => {
+    if (now - windowStart >= windowMs) { hits.clear(); windowStart = now; }
+    const count = (hits.get(ip) ?? 0) + 1;
+    hits.set(ip, count);
+    return count <= limit;
+  };
+}
+
+// The request's JSON body: { body }, { invalid: true }, or null once answered 413 (over max bytes).
+async function readJson(req, max, json) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    // Answered before leaving the loop, which destroys the unread request and its socket.
+    if (size > max) { json(413, { error: 'payload_too_large' }, { connection: 'close' }); return null; }
+    chunks.push(chunk);
+  }
+  try { return { body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }; } catch { return { invalid: true }; }
+}
 
 // A JA4 header is read only from fingerproxy or when named (ja4Header): proxies pass on headers a client sends itself
 // (through Cloudflare a client's own x-ja4 and cf-ja4 reached the server), so name only one the edge always overwrites.
-export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv' } = {}) {
+// rateLimit: identify calls per minute per IP (0 = none). highActivity: see identify().
+export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 0, highActivity = undefined } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
+  const allow = rateLimit > 0 ? rateLimiter(rateLimit) : null;
   // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
   // so the client is that many entries from the right); true trusts the whole header (left-most entry, spoofable).
   const hops = trustProxy === true ? Infinity : Math.max(fingerproxy ? 1 : 0, Math.trunc(Number(trustProxy)) || 0);
@@ -33,22 +128,13 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
     try {
       const pathname = new URL(req.url, 'http://x').pathname;
       if (req.method === 'POST' && pathname === '/identify') {
-        const chunks = [];
-        let size = 0;
-        for await (const chunk of req) {
-          size += chunk.length;
-          if (size > 262144) {
-            json(413, { error: 'payload_too_large' }, { connection: 'close' });
-            req.destroy();
-            return;
-          }
-          chunks.push(chunk);
-        }
-        let body;
-        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-        catch { json(400, { error: 'invalid_json' }); return; }
         const forwarded = hops && typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',').map(value => value.trim()).filter(Boolean) : [];
         const ip = forwarded.length ? forwarded[Math.max(0, forwarded.length - hops)] : (req.socket.fpRemoteAddress ?? req.socket.remoteAddress ?? null);
+        if (allow && !allow(ip)) { json(429, { error: 'too_many_requests' }, { 'retry-after': '60' }); return; }
+        const read = await readJson(req, 262144, json);
+        if (!read) return;
+        if (read.invalid) { json(400, { error: 'invalid_json' }); return; }
+        const { body } = read;
         const edgeJa4 = hops && ja4Header && !req.socket.ja4 && typeof req.headers[ja4Header] === 'string' ? req.headers[ja4Header] : null;
         const ja4 = req.socket.ja4 ?? edgeJa4;
         // fingerproxy sets X-HTTP2-Fingerprint only on HTTP/2 and passes a client's own copy through on HTTP/1.1, so it counts
@@ -61,7 +147,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         if (cookie) { try { cookieToken = decodeURIComponent(cookie.slice(cookieName.length + 1)); } catch {} }
         const tcp = p0f ? await p0f(ip) : null;
         let result;
-        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret }); }
+        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret, highActivity }); }
         catch (error) { if (error instanceof TypeError) { json(400, { error: 'invalid_body' }); return; } throw error; }
         const response = { requestId: result.event.requestId, visitorId: result.event.visitorId, visitorFound: result.event.visitorFound, confidence: result.event.confidence, token: result.visitorToken };
         if (sealKey) response.sealedResult = seal(result.event, sealKey);
@@ -75,23 +161,51 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         }
         return;
       }
-      const matchEvent = req.method === 'GET' && /^\/events\/(.+)$/.exec(pathname);
-      const matchVisitor = req.method === 'GET' && /^\/visitors\/(.+)$/.exec(pathname);
-      if (matchEvent || matchVisitor) {
+      const api = /^\/(events|visitors)\/(.+)$/.exec(pathname);
+      if (api && ['GET', 'PUT', 'DELETE'].includes(req.method)) {
         const supplied = req.headers['auth-api-key'];
         const actual = Buffer.from(typeof supplied === 'string' ? supplied : '');
         const expected = Buffer.from(apiKey);
         if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) { json(403, { error: 'forbidden' }); return; }
-        if (matchEvent) {
-          const event = await store.getEvent(decodeURIComponent(matchEvent[1]));
+        const [, kind, rawId] = api;
+        const id = decodeURIComponent(rawId);
+        const params = new URL(req.url, 'http://x').searchParams;
+        const route = req.method + ' ' + kind + (kind === 'events' && rawId === 'search' ? ' search' : '');
+        if (route === 'GET events search') {
+          const options = searchOptions(params);
+          if (typeof options === 'string') { json(400, { error: 'invalid_request', message: options }); return; }
+          const { events, next } = await store.search(options);
+          json(200, next ? { events, paginationKey: next.join('.') } : { events });
+        } else if (route === 'GET events') {
+          const event = await store.getEvent(id);
           if (!event) json(404, { error: 'not_found' }); else json(200, event);
-          return;
-        }
-        const visitorId = decodeURIComponent(matchVisitor[1]);
-        const rawLimit = new URL(req.url, 'http://x').searchParams.get('limit');
-        const parsed = rawLimit === null ? 50 : parseInt(rawLimit, 10);
-        const limit = Number.isNaN(parsed) ? 50 : Math.max(1, Math.min(500, parsed));
-        json(200, { visitorId, visits: await store.visits(visitorId, { limit }) });
+        } else if (route === 'PUT events') {
+          const read = await readJson(req, 32768, json);
+          if (!read) return;
+          const { body } = read;
+          const change = {};
+          let valid = body !== null && typeof body === 'object' && !Array.isArray(body) && Object.keys(body).length > 0;
+          for (const [key, value] of valid ? Object.entries(body) : []) {
+            if (key === 'linkedId' && typeof value === 'string' && value.length <= 256) change.linkedId = value;
+            else if (key === 'tag' && plainTag(value)) change.tag = value;
+            else if (key === 'suspect' && typeof value === 'boolean') change.suspect = value;
+            else valid = false;
+          }
+          if (!valid) { json(400, { error: 'invalid_request', message: 'request body is not valid' }); return; }
+          // Like Fingerprint, events older than 10 days cannot be changed.
+          const event = await store.getEvent(id);
+          if (!event || event.timestamp < Date.now() - 10 * DAY) { json(404, { error: 'not_found' }); return; }
+          await store.updateEvent(id, change);
+          json(200, {});
+        } else if (route === 'DELETE visitors') {
+          // Every event of the visitor goes; its stored tokens then point at no visitor, so the browser gets a new ID.
+          if (await store.deleteVisitor(id) > 0) json(200, {}); else json(404, { error: 'not_found' });
+        } else if (route === 'GET visitors') {
+          const rawLimit = params.get('limit');
+          const parsed = rawLimit === null ? 50 : parseInt(rawLimit, 10);
+          const limit = Number.isNaN(parsed) ? 50 : Math.max(1, Math.min(500, parsed));
+          json(200, { visitorId: id, visits: await store.visits(id, { limit }) });
+        } else json(404, { error: 'not_found' });
         return;
       }
       const staticFiles = { '/': [join(root, 'public', 'index.html'), 'text/html; charset=utf-8'], '/agent.js': [join(root, 'public', 'agent.js'), 'text/javascript; charset=utf-8'], '/frame.html': [join(root, 'public', 'frame.html'), 'text/html; charset=utf-8'] };
@@ -187,7 +301,15 @@ if (import.meta.main) {
   const lists = Object.fromEntries((process.env.IP_LISTS ?? '').split(',').filter(Boolean).map(pair => pair.split(/=(.*)/s, 2)));
   const geo = process.env.GEO_DB || process.env.IP_LISTS ? openGeo(process.env.GEO_DB?.split(',') ?? [], lists) : null;
   const p0f = process.env.P0F_SOCKET ? openP0f(process.env.P0F_SOCKET) : null;
-  const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', ja4Header: process.env.JA4_HEADER || undefined, geo, p0f });
+  const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', ja4Header: process.env.JA4_HEADER || undefined, geo, p0f,
+    rateLimit: Number(process.env.RATE_LIMIT ?? 0), highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined });
+  // RETENTION_DAYS: events older than that are deleted at startup and every hour.
+  const days = Number(process.env.RETENTION_DAYS ?? 0);
+  if (days > 0) {
+    const purge = async () => { try { await store.deleteBefore(Date.now() - days * DAY); } catch (error) { console.error('retention: ' + error.message); } };
+    purge();
+    setInterval(purge, 3600000).unref();
+  }
   const { url } = await app.listen(Number(process.env.PORT ?? (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');
   console.log('visitorprint listening on ' + url);
 }

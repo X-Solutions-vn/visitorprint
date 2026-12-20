@@ -61,7 +61,43 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
       for (const e of events) assert.deepEqual(await store.getEvent(e.requestId), e);
       assert.equal(await store.getEvent('missing'), null);
       assert.equal((await store.visits('V1')).length, 9);
+      // Velocity, search, update and delete: same answers too. linkedIds hold a NUL, which Postgres refuses in a TEXT column.
+      const now = 1_700_000_000_030;
+      for (let i = 0; i < 40; i++) {
+        const e = { ...events[i], requestId: 'q' + i, timestamp: now - i * 250000, ip: '10.0.0.' + (i % 6), linkedId: i % 4 ? 'ünï\u0000' + (i % 3) : null, ipInfo: { asn: 1, country: ['VN', 'SE', null][i % 3] } };
+        lite.saveEvent(e); await store.saveEvent(e);
+      }
+      for (const visitorId of ['V0', 'V5', 'none']) for (const ip of ['10.0.0.1', null]) for (const linkedId of ['ünï\u00001', null]) for (const limit of [10000, 3]) {
+        const q = { visitorId, ip, country: 'VN', linkedId, now, limit };
+        assert.deepEqual(await store.velocity(q), lite.velocity(q), JSON.stringify(q));
+      }
+      for (const o of [{}, { reverse: true }, { start: now - 5000000, end: now }, { visitorId: 'V3' }, { linkedId: 'ünï\u00002' }, { match: e => e.ip === '10.0.0.2' }, { maxScan: 7, match: e => e.ip === '10.0.0.5' }])
+        for (const limit of [1, 4, 100]) {
+          // Cursors hold row ids, which differ (the failed insert above used one of Postgres's), so pages are compared by events.
+          const pages = async s => { const out = []; for (let after = null, page; !page || page.next; after = page.next) { page = await s.search({ ...o, limit, after }); out.push([page.events, !page.next]); } return out; };
+          assert.deepEqual(await pages(store), await pages(lite), JSON.stringify({ ...o, limit }));
+        }
+      const change = { linkedId: 'x\u0000y', tag: { t: 'ü' }, suspect: true };
+      assert.deepEqual(await store.updateEvent('q1', change), lite.updateEvent('q1', change));
+      assert.deepEqual(await store.getEvent('q1'), lite.getEvent('q1'));
+      assert.equal(await store.updateEvent('missing', change), null);
+      assert.equal(await store.deleteBefore(now - 9000000), lite.deleteBefore(now - 9000000));
+      assert.equal(await store.deleteVisitor('V2'), lite.deleteVisitor('V2'));
+      assert.equal(await store.deleteVisitor('V2'), 0);
     } finally { lite.close(); }
+  });
+
+  await t.test('a table from an older version gains the new columns, with several processes opening it', async () => {
+    const legacy = 'visitorprint_old_' + randomBytes(4).toString('hex');
+    await admin.query(`CREATE SCHEMA ${legacy}; CREATE TABLE ${legacy}.events (id BIGSERIAL PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, visitor_id TEXT NOT NULL, ts BIGINT NOT NULL, ip_prefix TEXT, ja4 TEXT, asn BIGINT, data TEXT NOT NULL)`);
+    try {
+      const scopedOld = url + (url.includes('?') ? '&' : '?') + 'options=' + encodeURIComponent('-c search_path=' + legacy);
+      const opened = await Promise.all([1, 2, 3].map(() => openPgStore(scopedOld)));
+      try {
+        await opened[0].saveEvent({ requestId: 'o', visitorId: 'A', timestamp: 1, ip: '1.1.1.1', signals: {} });
+        assert.equal((await opened[1].velocity({ visitorId: 'A', ip: '1.1.1.1', now: 2, limit: 10 })).ip.earlier, 1);
+      } finally { for (const s of opened) await s.close(); }
+    } finally { await admin.query(`DROP SCHEMA ${legacy} CASCADE`); }
   });
 
   await t.test('simultaneous first visits handled by two server processes get one visitorId', async () => {

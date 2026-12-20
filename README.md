@@ -29,10 +29,13 @@ node src/server.js            # https://0.0.0.0:8443, demo page at /
 | `FINGERPROXY=1` | behind fingerproxy: JA4 from `X-JA4-Fingerprint`, HTTP/2 fingerprint from `X-HTTP2-Fingerprint` (implies one proxy) |
 | `JA4_HEADER` | with `TRUST_PROXY`, the header the edge puts the client's JA4 in; name only one the edge always overwrites (see Network signals). Unset: no JA4 header is read |
 | `GEO_DB` | comma-separated MaxMind-format `.mmdb` files: GeoLite2-ASN + GeoLite2-Country or -City, or the free [DB-IP Lite](https://db-ip.com/db/lite.php) ASN + Country (CC-BY-4.0, credit DB-IP); optionally GeoIP2-Anonymous-IP |
-| `IP_LISTS` | comma-separated `flag=file` pairs of free IP lists (one address or CIDR per line; see Network signals): `tor_exit_node`, `anonymous_vpn`, `hosting_provider`, `public_proxy`, `residential_proxy` join `ipInfo.anonymous`; `relay` sets `ipInfo.relay` |
+| `IP_LISTS` | comma-separated `flag=file` pairs of free IP lists (one address or CIDR per line; see Network signals): `tor_exit_node`, `anonymous_vpn`, `hosting_provider`, `public_proxy`, `residential_proxy` join `ipInfo.anonymous`; `relay` sets `ipInfo.relay`; `email_spam`, `attack_source` join `ipInfo.blocklist` (see Smart signals) |
 | `P0F_SOCKET` | API socket of a p0f 3 daemon on this host (`p0f -i <iface> -s /run/p0f.sock`, as root, Linux only) |
 | `DATABASE_URL` | `postgres://user:password@host:5432/db`: keep events in Postgres (the table is created on start), so several server processes can share them. Without it, SQLite |
 | `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db` (SQLite, one process), 8443/8080, `0.0.0.0` |
+| `RATE_LIMIT` | identify calls per minute per client IP; past it `429` with `retry-after: 60`. Unset or 0: no limit |
+| `HIGH_ACTIVITY` | more events of one visitor in 24 hours than this sets `highActivity` (default 100, at most 10,000: past that the day is not counted; 0 turns it off) |
+| `RETENTION_DAYS` | events older than this are deleted at start and every hour. Unset: kept |
 
 ## Use
 
@@ -53,14 +56,32 @@ Send only `requestId` (or `sealedResult`) to your backend and look the result up
 ```sh
 curl -H "Auth-API-Key: $API_KEY" https://your-site.example/events/<requestId>
 curl -H "Auth-API-Key: $API_KEY" "https://your-site.example/visitors/<visitorId>?limit=50"
+curl -H "Auth-API-Key: $API_KEY" "https://your-site.example/events/search?limit=20&vpn=true&min_suspect_score=10"
+curl -X PUT -H "Auth-API-Key: $API_KEY" -d '{"linkedId":"order-42","tag":{"note":"chargeback"},"suspect":true}' https://your-site.example/events/<requestId>
+curl -X DELETE -H "Auth-API-Key: $API_KEY" https://your-site.example/visitors/<visitorId>
 ```
 
 The event holds `visitorId`, `method` (`stored` | `fuzzy` | `new`), `confidence.score`, `ip`, `ja4`, `http2`, `headerOrder`,
-`ipInfo` (ASN, country, anonymous-IP flags, `relay`), `tcp` (p0f's OS guess), `vpn`, `incognito`, `userAgent`, `bot` (BotD verdict recomputed on the server),
+`ipInfo` (ASN, country, anonymous-IP flags, `relay`, `blocklist`), `tcp` (p0f's OS guess), `vpn`, `incognito`, `userAgent`, `bot` (BotD verdict recomputed on the server),
 `tampering` (BotD missing, UA header differs from the browser, a browser UA over a TLS client that offers no ALPN, platform
 mismatch, HTTP/2 stack of another browser than the UA claims; an iPhone showing the desktop site and iPadOS Safari send a
-Mac User-Agent and pass), `linkedId`, `tag` and the hashed signals. Decrypt a sealed result with `unseal()` from
-`src/seal.js` (accepts several keys for rotation) and check webhooks with `verifyWebhook()`.
+Mac User-Agent and pass), the Smart signals below, `linkedId`, `tag`, `suspect` (once set through the API) and the hashed
+signals. Decrypt a sealed result with `unseal()` from `src/seal.js` (accepts several keys for rotation) and check webhooks
+with `verifyWebhook()`.
+
+The write and search calls follow Fingerprint's Server API v3:
+
+- `GET /events/search` needs `limit` (at most 100 per page) and takes `visitor_id`, `linked_id`, `ip_address` (CIDR),
+  `bot` (`all`, `good`, `bad`, `none`), `start` and `end` (Unix ms, exclusive; neither = the last 7 days), `reverse`,
+  `suspect`, `min_suspect_score`, and `true` or `false` for `vpn`, `virtual_machine`, `tampering`, `anti_detect_browser`,
+  `incognito`, `privacy_settings`, `ip_blocklist`, `datacenter`, `developer_tools` and `proxy` (events without that signal
+  are left out). Newest first; the answer's `paginationKey` is the next page's `pagination_key`. A bad parameter gets
+  `400 {"error":"invalid_request","message":…}` with Fingerprint's message (`invalid limit`, `invalid ip address`, …).
+- `PUT /events/<requestId>` with any of `linkedId` (up to 256 characters), `tag` (an object, up to 16 KB) and `suspect`
+  (a boolean, for the `suspect` filter) changes an event up to 10 days old: `200 {}`; another key or type `400`; an unknown
+  or older event `404`.
+- `DELETE /visitors/<visitorId>` deletes every event of the visitor (`200 {}`, `404` when there is none). The token the
+  browser keeps then names no visitor, so its next visit gets a new visitorId.
 
 ## How a visitor is identified
 
@@ -193,14 +214,45 @@ or nothing (no score), and by default it sends a sample of runs to its vendor an
   [Public Suffix List](https://publicsuffix.org/) entry such as `github.io` or `pages.dev` counts as its own site). Firefox
   private windows still grant the frame access and WebKit never does, so neither is asked.
 
+## Smart signals
+
+Every event carries Fingerprint's Smart Signals in their v3 shapes, `null` when the server cannot tell (no WebGL, an agent
+without checks, no IP list for it):
+
+| Field | Set from |
+| --- | --- |
+| `velocity` | counts over the last 5 minutes, hour and 24 hours, this event included: the visitor's `events`, `distinctIp`, `distinctCountry` and `distinctLinkedId`, the IP's `ipEvents`, the linkedId's `distinctIpByLinkedId` and `distinctVisitorIdByLinkedId`. Each `{ intervals: { 5m, 1h, 24h } }`, or `{}` with nothing to count (no linkedId, no country database) |
+| `highActivity` | `{ result, dailyRequests }`: more than `HIGH_ACTIVITY` events of the visitor in 24 hours |
+| `virtualMachine` | the WebGL renderer is a software or virtual GPU: SwiftShader (Chromium without a GPU), llvmpipe, softpipe, virgl, VMware, VirtualBox, Parallels, QEMU, Hyper-V, Microsoft Basic Render Driver |
+| `developerTools` | a `console.table` of 200 rows takes 1 ms or more, so something renders the console |
+| `privacySettings` | a two-colour canvas reads back with other pixels: canvas randomisation |
+| `antiDetectBrowser` | `{ result, apis }`: browser APIs a script replaced (canvas, WebGL, audio, `navigator`, `screen`, timezone, `Function.prototype.toString`). A native function prints `[native code]` under its own name, has no `prototype`, sits on the prototype and not the object, and a native getter refuses an object that is not a real instance |
+| `tor`, `proxy` | the IP is on the `tor_exit_node` list; on `public_proxy` (`details.proxyType: data_center`) or `residential_proxy` (`residential`) |
+| `ipBlocklist` | `{ result, details: { emailSpam, attackSource } }` from the `email_spam` and `attack_source` lists |
+| `suspectScore` | `{ result }`: the sum of Fingerprint's published web weights for the signals that fired: virtual machine, Tor, data-center proxy and email spam 14, attack source 13, tampering, anti-detect browser and developer tools 8, bot 7, privacy settings, residential proxy and high activity 6, incognito, public VPN and relay 4, timezone mismatch 3 (velocity and the OS-mismatch VPN method do not count, as in Fingerprint) |
+
+The agent sends its checks next to the components, not in them, so they never change the visitor's signals. Measured on
+one PC through the agent and server: Edge 159 with `--disable-gpu` renders WebGL with SwiftShader (`virtualMachine: true`),
+with its GPU `false`. A `console.table` took 0 ms in Edge 159 and Firefox 159 and 2-5 ms with DevTools open, and also under
+Playwright on Edge and WebKit, which listen to the console (Playwright's Firefox does not). The canvas came back changed in
+Brave 1.101 (165 of 256 pixels) and Firefox with `resistFingerprinting` (all of them), unchanged in Edge, Firefox and WebKit,
+private windows included. Every checked API was native in Edge, Brave, Firefox and WebKit; the end-to-end test's spoofing
+script was caught on all five APIs it replaces, and so were the same overrides wrapped in a `Proxy`, one set on `navigator`
+itself, and a stealth-plugin getter behind a patched `Function.prototype.toString`. Velocity is counted in the database
+through the visitor, IP and linkedId indexes, at most 10,000 earlier events per key (past that the 24-hour count is left
+out; Fingerprint leaves it out past 20,000).
+
 ## Tests
 
 `npm test` runs unit and server tests (the network tests use the test databases published in
 [maxmind/MaxMind-DB](https://github.com/maxmind/MaxMind-DB), Apache-2.0 or MIT, copied to `test/fixtures`, and a fake p0f).
-With `GEO_DB=asn.mmdb,country.mmdb` it also checks real databases (passes with DB-IP Lite 2026-12).
+With `GEO_DB=asn.mmdb,country.mmdb` it also checks real databases (passes with DB-IP Lite 2026-12). They also cover the
+Server API search, update and delete with Fingerprint's error messages, the rate limit, velocity over its three windows and
+the 10,000-event cap, the suspect score, and a table from an older version gaining the new columns.
 `test/e2e.test.js` drives real Microsoft Edge through `playwright-core` over HTTPS: same profile, cookie cleared (restored from
 localStorage), cookie and localStorage cleared (restored from IndexedDB), fresh context with a different timezone, locale and
-window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new visitor), an InPrivate window (incognito with a
+window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new visitor, anti-detect browser), a stealth-plugin
+override behind a patched `toString` (anti-detect browser), Edge without a GPU (virtual machine), an InPrivate window (incognito with a
 frame on 127.0.0.1, same visitor), a non-automated browser (not flagged as a bot) and phones (mobile emulation) that differ
 only in screen width (two models, two visitor IDs), and two units of one phone model on two networks of one carrier
 (two visitor IDs; a desktop browser on those networks is matched). It is skipped when Edge is not installed. `test/proxy.e2e.test.js` puts the real fingerproxy binary in front
@@ -210,8 +262,9 @@ each private window keeps its browser's visitor ID and that engines are never me
 skipped. `test/p0f.e2e.test.js` asks a real p0f (`P0F_SOCKET`, Linux; passes in
 WSL with p0f 3.09b started as root with `p0f -i any -s /run/p0f.sock`, run by a Linux build of Node).
 `test/pg.test.js` needs a Postgres server (`TEST_DATABASE_URL=postgres://...`; passes on PostgreSQL 18.7) and works in a
-throw-away schema: the Postgres store returns the same candidates, visits and events as SQLite for 200 events and 1,280 candidate
-queries, four processes starting together create the table once (without the advisory lock 45 of 60 such starts failed), two
+throw-away schema: the Postgres store returns the same candidates, visits, events, velocity counts and search pages as SQLite
+for 200 events and 1,280 candidate queries, four processes starting together create the table once (without the advisory lock
+45 of 60 such starts failed), three opening a table from an older version add its new columns once, two
 servers on one database recognise each other's visitor, and simultaneous first visits handled by two processes get one
 visitorId. Measured with two real server processes on one database, 40 pairs of simultaneous first visits from one /24, one
 to each process: 40 pairs got two visitorIds before the per-prefix lock, none with it. The lock costs little: 300 visits
@@ -251,16 +304,21 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   checks and the phone screen; the server adds JA4, HTTP/2, header order, IP, ASN, country, IP lists and p0f.
 - Browsers only: no Android or iOS SDK, so none of the app identifiers Fingerprint Pro's SDKs add (Android ID, MediaDrm ID,
   identifierForVendor).
-- The Server API reads events and visit histories only: it cannot update an event, search events or delete a visitor. The
-  database is yours: `DELETE FROM events WHERE visitor_id = ?` (`$1` on Postgres) removes one visitor's data.
-- No rate limiting and no data-retention job.
-- No schema migrations: a database created before the `wide_key` and `heavy_key` columns (2026-12-20) fails to open until
-  `ALTER TABLE events ADD COLUMN wide_key TEXT` and the same for `heavy_key` are run; its older events are then candidates
-  only on their own /24 until they are 30 days old.
+- Smart signals are rules, not Fingerprint's trained models: anti-detect browsers patched in their engine replace no API in
+  JavaScript and pass; a VM with GPU passthrough shows a real GPU and passes; `developerTools` is also `true` under automation
+  (Playwright on Chromium and WebKit); `highActivity` uses a fixed threshold, not the customer's busiest 2%. No list ships for
+  `email_spam`, `attack_source`, `public_proxy` or `residential_proxy`, and none was tried: bring your own.
+- Search returns at most 100 events per page and filters in the server everything but visitor, linkedId and time, reading at
+  most 5,000 events per call, so a rare filter can return a short page with a `paginationKey` to go on. `bot=good` finds
+  nothing (there is no list of good bots).
+- The rate limit is in memory with a fixed one-minute window, per server process: behind several processes each allows the
+  limit. Visitors behind one NAT share it.
+- A database from an older version gets the new columns when it opens, without backfill: its older events are candidates
+  only on their own /24, and count in velocity and search only by visitor and time, until they age out.
 - Requests from one /24 are identified one at a time (on Postgres across all server processes), so that two first visits
   of a browser arriving together (two tabs) get one visitorId. Visitors behind one carrier-grade NAT therefore queue.
 
 ## Legal
 
 Fingerprinting is personal-data processing under GDPR and Vietnamese personal-data protection law: state the purpose (fraud prevention),
-get consent where required, set a retention period and let users ask for deletion.
+get consent where required, set a retention period (`RETENTION_DAYS`) and let users ask for deletion (`DELETE /visitors/<visitorId>`).

@@ -97,7 +97,38 @@ test('different device (spoofed GPU/canvas/audio) -> new visitorId', async () =>
   const r = await visit(ctx);
   assert.equal(r.ev.method, 'new');
   assert.equal(known.has(r.visitorId), false);
+  assert.deepEqual(r.ev.antiDetectBrowser, { result: true, apis: ['HTMLCanvasElement.toDataURL', 'WebGLRenderingContext.getParameter', 'WebGL2RenderingContext.getParameter', 'AudioBuffer.getChannelData', 'Navigator.hardwareConcurrency'] });
   await ctx.close();
+});
+
+test('smart signals from the agent: overrides hidden behind a patched toString, a GPU-less machine, a console listener', async () => {
+  // A stealth plugin's trick: a getter whose toString is patched to look native. Caught by the getter accepting a fake instance.
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  await ctx.addInitScript(() => {
+    const native = new Map();
+    const toString = Function.prototype.toString;
+    Function.prototype.toString = new Proxy(toString, { apply: (target, self, args) => native.get(self) ?? Reflect.apply(target, self, args) });
+    native.set(Function.prototype.toString, 'function toString() { [native code] }');
+    const get = Object.getOwnPropertyDescriptor({ get hardwareConcurrency() { return 4; } }, 'hardwareConcurrency').get;
+    native.set(get, 'function get hardwareConcurrency() { [native code] }');
+    Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', { get, configurable: true, enumerable: true });
+  });
+  const stealth = await visit(ctx);
+  assert.deepEqual(stealth.ev.antiDetectBrowser, { result: true, apis: ['Navigator.hardwareConcurrency'] });
+  await ctx.close();
+  const plain = await visit(await human.newContext({ ignoreHTTPSErrors: true }));
+  assert.deepEqual(plain.ev.antiDetectBrowser, { result: false, apis: [] });
+  assert.deepEqual(plain.ev.virtualMachine, { result: false });
+  assert.deepEqual(plain.ev.privacySettings, { result: false });
+  // Playwright listens to the console over CDP, as DevTools do.
+  assert.deepEqual(plain.ev.developerTools, { result: true });
+  // Without a GPU Chromium renders WebGL with SwiftShader, as in a VM without GPU passthrough.
+  const noGpu = await chromium.launch({ channel: 'msedge', headless: true, args: ['--disable-gpu'] });
+  try {
+    const vm = await visit(await noGpu.newContext({ ignoreHTTPSErrors: true }));
+    assert.deepEqual(vm.ev.virtualMachine, { result: true });
+    assert.ok(vm.ev.suspectScore.result >= 7 + 14 + 8, 'bot, VM, developer tools: ' + vm.ev.suspectScore.result);
+  } finally { await noGpu.close(); }
 });
 
 test('phones alike in every signal but screen width get different visitorIds', async () => {

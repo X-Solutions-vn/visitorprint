@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { openStore } from '../src/store.js';
 import { signalsFrom } from '../src/match.js';
-import { MIN_SIGNALS, ipPrefix, signToken, verifyToken, detectBot, checkTampering, identify } from '../src/identify.js';
+import { MIN_SIGNALS, ipPrefix, signToken, verifyToken, detectBot, checkTampering, identify, VELOCITY_LIMIT } from '../src/identify.js';
 
 const now = 1_700_000_000_000;
 const secret = 'test-secret';
@@ -184,5 +184,76 @@ test('identify stores, reuses, matches and validates visitors', async () => {
     assert.equal(bounds.event.userAgent, null);
     const unknown = await identify({ store, body: { components: {}, stored: ['forged', signToken('missing', secret)] }, tokenSecret: secret, now: now + 7 });
     assert.equal(unknown.event.method, 'new');
+  } finally { store.close(); }
+});
+
+test('smart signals: virtual machine, developer tools, privacy settings, anti-detect, IP lists and the suspect score', async () => {
+  const store = openStore(':memory:');
+  try {
+    const run = (body, o = {}) => identify({ store, body, ip: '203.0.113.7', userAgent: fixture.botd.userAgent.value, tokenSecret: secret, now, ...o });
+    const plain = await run(structuredClone(fixture));
+    // The fixture: a headless Edge (bot 7) on an NVIDIA GPU, sent without checks (an older agent): nothing else can tell.
+    assert.deepEqual([plain.event.virtualMachine, plain.event.developerTools, plain.event.privacySettings, plain.event.antiDetectBrowser], [{ result: false }, null, null, null]);
+    assert.deepEqual([plain.event.tor, plain.event.proxy, plain.event.ipBlocklist], [null, null, null]);
+    assert.deepEqual(plain.event.suspectScore, { result: 7 });
+
+    const body = structuredClone(fixture);
+    body.components.webGlBasics.value.rendererUnmasked = 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)';
+    body.checks = { devtoolsMs: 3.2, canvasNoise: 165, overridden: ['Navigator.hardwareConcurrency', 42, 'x'.repeat(65), 'HTMLCanvasElement.toDataURL'] };
+    const ipInfo = { asn: 1, country: 'VN', anonymous: ['tor_exit_node', 'public_proxy'], relay: null, blocklist: ['attack_source'] };
+    const flagged = await run(body, { ipInfo });
+    assert.deepEqual(flagged.event.virtualMachine, { result: true });
+    assert.deepEqual(flagged.event.developerTools, { result: true });
+    assert.deepEqual(flagged.event.privacySettings, { result: true });
+    assert.deepEqual(flagged.event.antiDetectBrowser, { result: true, apis: ['Navigator.hardwareConcurrency', 'HTMLCanvasElement.toDataURL'] });
+    assert.deepEqual(flagged.event.tor, { result: true });
+    assert.deepEqual(flagged.event.proxy, { result: true, details: { proxyType: 'data_center' } });
+    assert.deepEqual(flagged.event.ipBlocklist, { result: true, details: { emailSpam: false, attackSource: true } });
+    // bot 7, anti-detect 8, VM 14, devtools 8, privacy 6, attack source 13, tor 14, data center proxy 14
+    assert.deepEqual(flagged.event.suspectScore, { result: 84 });
+    assert.deepEqual(flagged.event.tampering, plain.event.tampering, 'tampering reasons are unchanged');
+    assert.deepEqual(flagged.event.signals, { ...plain.event.signals, webGlBasics: flagged.event.signals.webGlBasics }, 'checks are not signals');
+
+    const quiet = await run({ ...structuredClone(fixture), checks: { devtoolsMs: 0, canvasNoise: 0, overridden: [] } }, { ipInfo: { anonymous: ['residential_proxy'] } });
+    assert.deepEqual([quiet.event.developerTools, quiet.event.privacySettings, quiet.event.antiDetectBrowser, quiet.event.proxy], [{ result: false }, { result: false }, { result: false, apis: [] }, { result: true, details: { proxyType: 'residential' } }]);
+    assert.deepEqual(quiet.event.suspectScore, { result: 13 });
+    for (const checks of [null, 'x', [], { devtoolsMs: 'slow', canvasNoise: -1, overridden: 'all' }]) {
+      const { event } = await run({ ...structuredClone(fixture), checks });
+      assert.deepEqual([event.developerTools, event.privacySettings, event.antiDetectBrowser], [null, null, null], JSON.stringify(checks));
+    }
+  } finally { store.close(); }
+});
+
+test('velocity and high activity', async () => {
+  const store = openStore(':memory:');
+  try {
+    const run = (o = {}) => identify({ store, body: { ...structuredClone(fixture), linkedId: o.linkedId }, ip: '203.0.113.7', userAgent: fixture.botd.userAgent.value, tokenSecret: secret, highActivity: 3, ...o });
+    const first = await run({ now });
+    assert.deepEqual(first.event.velocity, {
+      distinctIp: { intervals: { '5m': 1, '1h': 1, '24h': 1 } }, distinctLinkedId: {}, distinctCountry: {}, events: { intervals: { '5m': 1, '1h': 1, '24h': 1 } },
+      ipEvents: { intervals: { '5m': 1, '1h': 1, '24h': 1 } }, distinctIpByLinkedId: {}, distinctVisitorIdByLinkedId: {},
+    });
+    assert.deepEqual(first.event.highActivity, { result: false });
+    const cookieToken = first.visitorToken;
+    await run({ now: now + 1000, cookieToken, ip: '198.51.100.1', ipInfo: { country: 'SE' }, linkedId: 'user-1' });
+    await run({ now: now + 600000, cookieToken, linkedId: 'user-2' });
+    const fourth = await run({ now: now + 601000, cookieToken, ipInfo: { country: 'VN' }, linkedId: 'user-1' });
+    assert.deepEqual(fourth.event.velocity, {
+      distinctIp: { intervals: { '5m': 1, '1h': 2, '24h': 2 } }, distinctLinkedId: { intervals: { '5m': 2, '1h': 2, '24h': 2 } },
+      distinctCountry: { intervals: { '5m': 1, '1h': 2, '24h': 2 } }, events: { intervals: { '5m': 2, '1h': 4, '24h': 4 } },
+      ipEvents: { intervals: { '5m': 2, '1h': 3, '24h': 3 } }, distinctIpByLinkedId: { intervals: { '5m': 1, '1h': 2, '24h': 2 } },
+      distinctVisitorIdByLinkedId: { intervals: { '5m': 1, '1h': 1, '24h': 1 } },
+    });
+    assert.deepEqual(fourth.event.highActivity, { result: true, dailyRequests: 4 });
+    assert.equal(fourth.event.suspectScore.result, 7 + 6, 'bot and high activity');
+    const off = await run({ now: now + 602000, cookieToken, highActivity: 0 });
+    assert.equal(off.event.highActivity, null);
+    const nextDay = await run({ now: now + 2 * 86400000, cookieToken });
+    assert.deepEqual(nextDay.event.velocity.events, { intervals: { '5m': 1, '1h': 1, '24h': 1 } }, 'older than a day: not counted');
+    // Past VELOCITY_LIMIT earlier events the day is not counted: no 24h, and highActivity takes it as VELOCITY_LIMIT + 1.
+    const busy = { ...store, velocity: o => ({ ...store.velocity({ ...o, limit: 1 }), visitor: { ...store.velocity({ ...o, limit: 1 }).visitor, earlier: VELOCITY_LIMIT } }) };
+    const capped = await run({ store: busy, now: now + 2 * 86400000 + 1000, cookieToken, highActivity: 5000 });
+    assert.deepEqual(capped.event.velocity.events, { intervals: { '5m': 2, '1h': 2 } });
+    assert.deepEqual(capped.event.highActivity, { result: true, dailyRequests: VELOCITY_LIMIT + 1 });
   } finally { store.close(); }
 });

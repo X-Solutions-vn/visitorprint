@@ -59,6 +59,11 @@ test('openGeo with free IP lists: Tor exits, VPN and hosting ranges, iCloud Priv
     const merged = openGeo([fx('GeoLite2-ASN-Test.mmdb'), fx('GeoLite2-City-Test.mmdb')], { tor_exit_node: lists.tor_exit_node });
     assert.deepEqual(merged('89.160.20.115'), { asn: 29518, asnOrg: 'Bredband2 AB', country: 'SE', anonymous: [], relay: null }, 'no relay list: unknown');
     assert.deepEqual(openGeo([], { relay: lists.relay })('172.224.226.1'), { ...none, anonymous: null, relay: true }, 'a relay list alone says nothing about VPNs');
+    const blocked = openGeo([], { email_spam: file('spam.txt', '192.0.2.0/24\n'), attack_source: file('attack.txt', '192.0.2.7\n') });
+    assert.deepEqual(blocked('192.0.2.7'), { asn: null, asnOrg: null, country: null, anonymous: null, relay: null, blocklist: ['email_spam', 'attack_source'] }, 'block lists say nothing about VPNs');
+    assert.deepEqual(blocked('192.0.2.8').blocklist, ['email_spam']);
+    assert.deepEqual(blocked('203.0.113.1').blocklist, []);
+    assert.equal(Object.hasOwn(listed('185.220.101.1'), 'blocklist'), false, 'no block list loaded: no field');
     assert.throws(() => openGeo([], { tor_exit_node: file('empty.txt', '# nothing\n') }), /no addresses/);
     assert.throws(() => openGeo([], { vpn: lists.anonymous_vpn }), /unknown IP list flag: vpn/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
