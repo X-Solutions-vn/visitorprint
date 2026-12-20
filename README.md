@@ -59,7 +59,21 @@ Send only `requestId` (or `sealedResult`) to your backend and look the result up
 
 ### Apps
 
-There is no Android or iOS SDK; an app posts to `/identify` itself, with the IDs its platform keeps for it:
+An app is identified by the IDs its platform keeps for it. `sdk/android/VisitorPrint.java` (API 21 and later) and
+`sdk/ios/VisitorPrint.swift` (iOS 15 and later) send them: one file each, no dependency, copied into the app.
+
+```java
+VisitorPrint.Result r = VisitorPrint.identify(context, "https://your-site.example", "order-42"); // off the main thread; INTERNET permission
+```
+
+```swift
+let r = try await VisitorPrint.identify(endpoint: URL(string: "https://your-site.example")!, linkedId: "order-42")
+```
+
+Each sends the IDs below with the token of the last answer, keeps the new token (Android: a file in `getNoBackupFilesDir()`,
+left out of Auto Backup; iOS: the Keychain, this device only) and returns `requestId`, `visitorId`, `visitorFound`,
+`confidence` and `sealedResult`. On iOS neither `identifierForVendor` nor the Keychain can be read after a restart until the
+first unlock: `identify` then throws `VisitorPrint.Locked` rather than make a new visitor. An app can also post to `/identify` itself:
 
 ```json
 { "components": {}, "device": { "mediaDrmId": "<hex>", "androidId": "<hex>", "idfv": "<UUID>" }, "stored": ["<token>"] }
@@ -69,7 +83,8 @@ There is no Android or iOS SDK; an app posts to `/identify` itself, with the IDs
   as in `fingerprintjs-android` (MIT); `androidId` is `Settings.Secure.ANDROID_ID`. iOS: `idfv` is
   `UIDevice.current.identifierForVendor?.uuidString`. Send what you have; the first of `mediaDrmId`, `androidId`, `idfv` that
   is a real ID keys the device (8 to 256 characters of letters, digits and `+/=:.-`, not one repeated character such as an
-  all-zero UUID). `identifierForVendor` is nil after a restart until the first unlock: send no `idfv` then.
+  all-zero UUID). `identifierForVendor` is nil after a restart until the first unlock, and a call with neither an ID nor a
+  token makes a new visitor: wait for the unlock.
 - Keep the `token` from the answer and send it in `stored`: it wins as in a browser (`method: stored`). Without it (the app
   was reinstalled or its data cleared), the device ID finds the visitor (`method: device`, confidence 1).
 - The server stores an HMAC of the ID with `TOKEN_SECRET` (event field `deviceKey`), never the ID itself.
@@ -77,11 +92,14 @@ There is no Android or iOS SDK; an app posts to `/identify` itself, with the IDs
   device. BotD runs only in browsers, so a call with `device` is not counted as tampering for lacking it (a script posting
   its own JSON can claim to be an app, as it can forge BotD's data).
 
-Measured on 2026-12-20. The Redmi Note 8 Pro (Android 11) read its Widevine ID through the NDK (`AMediaDrm`, the call behind
-`MediaDrm`) in two separate processes: the first call was `new`, a call without the token found the same visitorId
-(`device`), with the token `stored`, and another MediaDrm ID got a new one. An app built for the iOS 26.5 Simulator kept its
-visitorId through a reinstall while another app of the same vendor stayed installed (`device`) and got a new one when every
-app of the vendor was removed, as Apple documents for `identifierForVendor`. By fingerprintjs-android's stability table the
+Measured on 2026-12-20 with the checks in `sdk/check` (see Tests). On the Redmi Note 8 Pro (Android 11) `VisitorPrint.java`,
+compiled on the phone and run outside an app, read the Widevine ID through `MediaDrm`: the first call was `new`, the next
+`stored`, and with its token file deleted and another Android ID the same visitorId came back (`device`), also in a new
+process from a fresh build. With MediaDrm failing, as on a phone without Widevine, the Android ID did the same, and another
+Android ID got another visitorId. In the iOS 26.5 Simulator `VisitorPrint.swift` in an app got `new`, then `stored`; `device`
+with its token deleted; `stored` after a reinstall (the Keychain outlived the app); and after a reinstall with the token
+deleted `device` while another app of the same vendor stayed installed, a new visitorId once every app of the vendor was
+removed, as Apple documents for `identifierForVendor`. By fingerprintjs-android's stability table the
 Android ID changes with a factory reset and the MediaDrm ID usually does not; both change when the app is signed with
 another key. Vendors report MediaDrm IDs shared by several devices of some makers, so a device ID is not proof on its own.
 
@@ -325,6 +343,9 @@ from one /24 at once took 1.2 s (0.9 s before), from 300 /24s 0.2 s either way.
 download `extension1.txt.tar.gz` and `extension2.txt.tar.gz` from the FP-Stalker repository (AGPL-3.0; the data is not copied
 here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.85] [--wide 0.95]`
 (about 15 seconds on one PC).
+`sdk/check` holds the checks of the app SDKs, run by hand and not part of `npm test`: `Probe.java` on an Android phone in
+Termux (outside an app, with a made-up Android ID) and `main.swift` as an app in the iOS Simulator. How to build and run each
+is at the top of the file.
 
 ## Not covered (compared with Fingerprint Pro)
 
@@ -354,9 +375,9 @@ here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.
   line. The paid GeoIP2 Anonymous-IP database was tried only with MaxMind's test file.
 - Fewer signals than the 100+ Fingerprint Pro states: on Edge 159 the agent sends 42 FingerprintJS components, 23 BotD
   checks and the phone screen; the server adds JA4, HTTP/2, header order, IP, ASN, country, IP lists and p0f.
-- No Android or iOS SDK: an app reads Android ID, MediaDrm ID or identifierForVendor and posts them itself (see Apps), and
-  none of the other device signals Fingerprint's SDKs collect is sent or matched. Checked on one Android phone and the iOS
-  Simulator, not on a physical iPhone app.
+- The app SDKs (see Apps) send the device ID and the token, none of the other device signals Fingerprint's SDKs collect, and
+  are one file to copy, not a Maven or Swift package. The Android one ran on one phone outside an app (`app_process`), not
+  in an installed APK; the iOS one in the Simulator, not on a physical iPhone.
 - Smart signals are rules, not Fingerprint's trained models: anti-detect browsers patched in their engine replace no API in
   JavaScript and pass; a VM with GPU passthrough shows a real GPU and passes; `developerTools` is also `true` under automation
   (Playwright on Chromium and WebKit); `highActivity` uses a fixed threshold, not the customer's busiest 2%. No list ships for
