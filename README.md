@@ -2,7 +2,7 @@
 
 Self-hosted visitor identification in the style of Fingerprint Pro, built from open-source parts:
 FingerprintJS v5 and BotD (both MIT) in the browser, a JA4 TLS fingerprint taken from the raw ClientHello on the server
-(or HTTP/2 + JA4 from [fingerproxy](https://github.com/wi1dcard/fingerproxy)), ASN data from MaxMind-format databases, VPN / Tor /
+(or HTTP/2 + JA4 from [fingerproxy](https://github.com/wi1dcard/fingerproxy), Apache-2.0, a separate binary), ASN data from MaxMind-format databases, VPN / Tor /
 hosting / iCloud Private Relay ranges from free IP lists, the TCP-stack OS from a [p0f](https://lcamtuf.coredump.cx/p0f3/) daemon,
 a persistent signed visitor ID, and fuzzy matching on the backend in SQLite or Postgres. Node 26 standard library (`node:sqlite`,
 `node:tls`) plus four MIT packages: the two FingerprintJS libraries, `mmdb-lib` and `pg`. Tested on Node 26 with Microsoft Edge 159, Brave 1.101,
