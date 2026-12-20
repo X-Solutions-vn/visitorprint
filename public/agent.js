@@ -23,8 +23,8 @@ function idb(mode, op) {
 }
 
 // Some WebKit builds never settle indexedDB.open; do not let a storage call hang identification.
-function settle(promise) {
-  return Promise.race([promise, new Promise(resolve => setTimeout(resolve, 1000, null))]);
+function settle(promise, ms = 1000) {
+  return Promise.race([promise, new Promise(resolve => setTimeout(resolve, ms, null))]);
 }
 
 // Private windows refuse the origin-private file system: Firefox with SecurityError, Safari/WebKit with an "unknown transient"
@@ -139,12 +139,14 @@ function lsSet(value) { try { localStorage.setItem(KEY, value); } catch {} }
 
 // frame: URL of public/frame.html on another site (another registrable domain, HTTPS) to detect Chromium incognito.
 export async function load({ endpoint = '', frame = null } = {}) {
-  const privacy = incognito(frame).catch(() => null); // started first: the frame needs a round trip to the other site
+  // Started first and given 3 s from here: a frame from another site needs a new renderer process, which took up to 2 s on a
+  // busy desktop (measured). get() right after load() waits for the rest of those 3 s at most, a later get() not at all.
+  const privacy = settle(incognito(frame).catch(() => null), 3000);
   const [FP, BotD] = await Promise.all([import(endpoint + '/fp.esm.js'), import(endpoint + '/botd.esm.js')]);
   const [fp, botd] = await Promise.all([FP.load({ monitoring: false }), BotD.load({ monitoring: false })]);
   return {
     async get({ linkedId, tag } = {}) {
-      const [{ components }, idbToken, isIncognito] = await Promise.all([fp.get(), idb('readonly', s => s.get(KEY)), settle(privacy)]);
+      const [{ components }, idbToken, isIncognito] = await Promise.all([fp.get(), idb('readonly', s => s.get(KEY)), privacy]);
       const phone = phoneScreen();
       if (phone) components.phoneScreen = { value: phone };
       const stored = [lsGet(), idbToken].filter(t => typeof t === 'string');
