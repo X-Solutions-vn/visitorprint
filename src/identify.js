@@ -58,12 +58,15 @@ export function checkTampering(input = {}) {
 }
 
 // Apps send the IDs their platform keeps (README, Apps). The visitor is keyed by the most lasting one sent: MediaDrm (kept
-// through most factory resets), else Android ID, else identifierForVendor. Stored as an HMAC: no raw ID in the database, and
-// servers with other secrets cannot join theirs. A constant (an all-zero UUID) would merge every device sending it: no key.
-// ponytail: one key per event; an app that stops sending its MediaDrm ID gets a new visitorId unless it sends its token.
+// through most factory resets), else Android ID, else identifierForVendor. The Android ID is also a second key (kinds
+// ['androidId']): another package can get another MediaDrm ID (it did on the Redmi), but apps signed with one key share the
+// Android ID (Android 8 and later). Stored as an HMAC: no raw ID in the database, and servers with other secrets cannot join
+// theirs. A constant (an all-zero UUID) would merge every device sending it: no key.
+// ponytail: visitors are found, never merged: apps that each got a visitorId before this key (events without android_key)
+// keep both.
 const DEVICE_IDS = ['mediaDrmId', 'androidId', 'idfv'];
-export function deviceKey(device, secret) {
-  for (const kind of DEVICE_IDS) {
+export function deviceKey(device, secret, kinds = DEVICE_IDS) {
+  for (const kind of kinds) {
     const value = device?.[kind];
     if (typeof value === 'string' && /^[\w+/=:.-]{8,256}$/.test(value) && new Set(value.toLowerCase().replace(/[^0-9a-z]/g, '')).size > 1)
       return createHmac('sha256', secret).update(kind + ':' + value).digest('hex').slice(0, 32);
@@ -185,9 +188,11 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
   }
   // A body with `device` comes from an app (README, Apps). An app is never fuzzy-matched: every unit of a model sends the
   // same signals, and a device ID not seen before is another device. It runs no BotD, so missing BotD is no tampering there.
-  const app = body.device != null, device = deviceKey(body.device, tokenSecret);
+  // The MediaDrm ID wins over the Android ID: it outlives a factory reset, and an app keeps its visitorId when a sibling
+  // app signed with the same key made another one first.
+  const app = body.device != null, device = deviceKey(body.device, tokenSecret), android = deviceKey(body.device, tokenSecret, ['androidId']);
   if (!visitorId && device) {
-    visitorId = await store.deviceVisitor(device);
+    visitorId = await store.deviceVisitor(device) ?? (android && await store.androidVisitor(android));
     if (visitorId) { method = 'device'; score = 1; }
   }
   let m = { visitorId: null, score: 0 };
@@ -246,6 +251,7 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     incognito: typeof body.incognito === 'boolean' ? body.incognito : null,
     userAgent: userAgent ?? null,
     deviceKey: device,
+    androidKey: android,
     url: typeof body.url === 'string' ? body.url.slice(0, 2048) : null,
     linkedId,
     tag: plainTag(body.tag),

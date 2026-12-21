@@ -87,7 +87,13 @@ first unlock: `identify` then throws `VisitorPrint.Locked` rather than make a ne
   token makes a new visitor: wait for the unlock.
 - Keep the `token` from the answer and send it in `stored`: it wins as in a browser (`method: stored`). Without it (the app
   was reinstalled or its data cleared), the device ID finds the visitor (`method: device`, confidence 1).
-- The server stores an HMAC of the ID with `TOKEN_SECRET` (event field `deviceKey`), never the ID itself.
+- Apps of one company on one phone: the MediaDrm ID can differ per package (it did on the Redmi below), but Android 8 and
+  later give apps signed with the same key the same Android ID. When the device ID finds no visitor, the Android ID is looked
+  up as well, so a second app signed with the first one's key joins its visitor; signed with another key it is another
+  visitor. On Google Play, choose "Use the same key as another app in this developer account" when setting up its app
+  signing. Visitors are found, never merged: two apps that each got a visitorId before this lookup (or before the server
+  stored the Android ID, an older version) keep both.
+- The server stores an HMAC of each ID with `TOKEN_SECRET` (event fields `deviceKey` and `androidKey`), never the ID itself.
 - An app is never fuzzy-matched: every unit of a model sends the same signals, and a device ID not seen before is another
   device. BotD runs only in browsers, so a call with `device` is not counted as tampering for lacking it (a script posting
   its own JSON can claim to be an app, as it can forge BotD's data).
@@ -95,12 +101,13 @@ first unlock: `identify` then throws `VisitorPrint.Locked` rather than make a ne
 Measured on 2026-12-20 and 2026-12-21 with the checks in `sdk/check` (see Tests). On the Redmi Note 8 Pro (Android 11)
 `VisitorPrint.java` in an app installed with adb read the Widevine ID through `MediaDrm`: the first launch was `new`, the next
 `stored`, also after an update installed over the app; after an uninstall and reinstall the same visitorId came back
-(`device`), also when the reinstalled app was signed with another key. The same app under another package name, signed with
-the same key, got another visitorId: on this phone each package gets its own MediaDrm ID and the server keys only the first
-ID sent, so two apps of one company are two visitors (on iOS, apps of one vendor share `identifierForVendor`). Run outside an
-app (`app_process`) with MediaDrm failing, as on a phone without Widevine, the Android ID found the visitor the same way, and
-another Android ID got another visitorId. On an iPhone 16 Pro Max (iOS 27.3; the app signed with an ad hoc profile and
-installed with go-ios) and in the iOS 26.5 Simulator, `VisitorPrint.swift` in an app got `new`, then `stored`; `device` with its
+(`device`), also when the reinstalled app was signed with another key. On this phone each package gets its own MediaDrm ID:
+the same app under another package name, signed with the same key, sent another MediaDrm ID and the same Android ID, and the
+Android ID found the first app's visitor (`device`; before the server looked it up, it got a new visitorId); under a third
+package name signed with another key it got another Android ID and another visitorId. Run outside an app (`app_process`)
+with MediaDrm failing, as on a phone without Widevine, the Android ID found the visitor the same way, and another Android
+ID got another visitorId. On an iPhone 16 Pro Max (iOS 27.3; the app signed with an ad hoc profile and installed with
+go-ios) and in the iOS 26.5 Simulator, `VisitorPrint.swift` in an app got `new`, then `stored`; `device` with its
 token deleted (on the iPhone also after an update installed over the app); `stored` after a reinstall (the Keychain outlived
 the app); after a reinstall with the token deleted, `device` while another app of the same vendor stayed installed; and a new
 visitorId once every app of the vendor was removed, as Apple documents for `identifierForVendor`. On the iPhone that other
@@ -322,8 +329,9 @@ out; Fingerprint leaves it out past 20,000).
 With `GEO_DB=asn.mmdb,country.mmdb` it also checks real databases (passes with DB-IP Lite 2026-12). They also cover the
 Server API search, update and delete with Fingerprint's error messages, the rate limit, compressed scripts and their 304s, velocity over its three windows and
 the 10,000-event cap, the suspect score, a table from an older version gaining the new columns, and apps: a reinstalled app
-found by its device ID, two units of one model with every signal equal kept apart, and unusable IDs (empty, too short, an
-all-zero UUID) ignored.
+found by its device ID, a second app signed with the same key found by the Android ID and one signed with another key kept
+apart, two units of one model with every signal equal kept apart, and unusable IDs (empty, too short, an all-zero UUID)
+ignored.
 `test/e2e.test.js` drives real Microsoft Edge through `playwright-core` over HTTPS: same profile, cookie cleared (restored from
 localStorage), cookie and localStorage cleared (restored from IndexedDB), fresh context with a different timezone, locale and
 window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new visitor, anti-detect browser), a stealth-plugin

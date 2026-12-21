@@ -284,6 +284,18 @@ test('apps: a device ID finds the visitor after a reinstall, and units of one mo
     // Another unit of the model on the same /24: every component equal, its own MediaDrm ID. Fuzzy matching would merge them.
     const twin = await app({ mediaDrmId: drm.replace('a3f1', 'b4e2') }, { t: 3 });
     assert.equal(twin.event.method, 'new');
+    // Another app of the company on that phone, signed with the same key: its own MediaDrm ID (one per package), the same
+    // Android ID (one per signing key). The Android ID finds the visitor, then its own MediaDrm ID does.
+    const sibling = { mediaDrmId: drm.replace('a3f1', 'c5d3'), androidId: '0000aaaa1111bbbb' };
+    const second = await app(sibling, { t: 3 });
+    assert.deepEqual([second.event.method, second.event.visitorId], ['device', first.event.visitorId]);
+    assert.match(second.event.androidKey, /^[0-9a-f]{32}$/);
+    assert.ok(!JSON.stringify(second.event).includes('0000aaaa1111bbbb'), 'no raw Android ID kept');
+    assert.equal((await app({ mediaDrmId: sibling.mediaDrmId }, { t: 3 })).event.visitorId, first.event.visitorId);
+    // Signed with another key: another Android ID, another visitor. The MediaDrm ID comes before the Android ID.
+    const other = await app({ mediaDrmId: drm.replace('a3f1', 'd6e4'), androidId: '7f6e5d4c3b2a1908' }, { t: 3 });
+    assert.equal(other.event.method, 'new');
+    assert.equal((await app({ mediaDrmId: drm.replace('a3f1', 'd6e4'), androidId: '0000aaaa1111bbbb' }, { t: 3 })).event.visitorId, other.event.visitorId);
     // No usable device ID: an all-zero UUID, an empty or too short value, another type.
     for (const device of [{ idfv: '00000000-0000-0000-0000-000000000000' }, { androidId: '' }, { mediaDrmId: 'abc' }, { mediaDrmId: 42 }, 'x', null]) {
       assert.equal(deviceKey(device, secret), null, JSON.stringify(device));
@@ -295,6 +307,7 @@ test('apps: a device ID finds the visitor after a reinstall, and units of one mo
     assert.notEqual(deviceKey({ idfv }, secret), deviceKey({ idfv }, 'other'));
     assert.equal(deviceKey({ androidId: 'x'.repeat(16), idfv }, secret), deviceKey({ idfv }, secret), 'an unusable ID falls through to the next');
     const phone = await app({ idfv }, { t: 5 });
+    assert.equal(phone.event.androidKey, null);
     assert.equal((await app({ idfv }, { t: 6 })).event.visitorId, phone.event.visitorId);
     assert.equal(store.deviceVisitor(deviceKey({ idfv }, secret)), phone.event.visitorId);
     store.deleteVisitor(phone.event.visitorId);
