@@ -1,5 +1,5 @@
 // visitorprint for Android apps (README, Apps): posts the MediaDrm ID, the Android ID and the token of the last answer to
-// /identify. One file, API 21+, no dependencies; the app needs the INTERNET permission.
+// /identify. API 21+, no dependencies; the library's manifest adds the INTERNET permission.
 package vn.xsolutions.visitorprint;
 
 import android.content.Context;

@@ -152,13 +152,16 @@ function watchInput() {
 function lsGet() { try { return localStorage.getItem(KEY); } catch { return null; } }
 function lsSet(value) { try { localStorage.setItem(KEY, value); } catch {} }
 
-// frame: URL of public/frame.html on another site (another registrable domain, HTTPS) to detect Chromium incognito.
+// endpoint: where the server is mounted ('' = this origin, '/fp' behind a proxy path); Fingerprint's other options (apiKey,
+// region, ...) are ignored. frame: URL of public/frame.html on another site (another registrable domain, HTTPS) to detect
+// Chromium incognito.
 export async function load({ endpoint = '', frame = null } = {}) {
   // Started first and given 3 s from here: a frame from another site needs a new renderer process, which took up to 2 s on a
   // busy desktop (measured). get() right after load() waits for the rest of those 3 s at most, a later get() not at all.
   const privacy = settle(incognito(frame).catch(() => null), 3000);
   const input = watchInput();
-  const [FP, BotD] = await Promise.all([import(endpoint + '/fp.esm.js'), import(endpoint + '/botd.esm.js')]);
+  // From the server, as Fingerprint's npm agent downloads its code: bundlers leave these imports alone.
+  const [FP, BotD] = await Promise.all([import(/* @vite-ignore */ /* webpackIgnore: true */ endpoint + '/fp.esm.js'), import(/* @vite-ignore */ /* webpackIgnore: true */ endpoint + '/botd.esm.js')]);
   const [fp, botd] = await Promise.all([FP.load({ monitoring: false }), BotD.load({ monitoring: false })]);
   return {
     async get({ linkedId, tag } = {}) {
@@ -180,3 +183,6 @@ export async function load({ endpoint = '', frame = null } = {}) {
     },
   };
 }
+
+// import FingerprintJS from 'visitorprint/agent', as from '@fingerprintjs/fingerprintjs-pro'.
+export default { load };

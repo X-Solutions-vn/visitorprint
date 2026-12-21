@@ -2,12 +2,36 @@
   "name": "visitorprint",
   "version": "0.1.0",
   "description": "Self-hosted FingerprintJS Pro-style visitor identification",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": {
+      "types": "./src/client.d.ts",
+      "default": "./src/client.js"
+    },
+    "./server": {
+      "types": "./src/server.d.ts",
+      "default": "./src/server.js"
+    },
+    "./agent": {
+      "types": "./public/agent.d.ts",
+      "default": "./public/agent.js"
+    }
+  },
+  "bin": {
+    "visitorprint": "src/server.js"
+  },
+  "files": [
+    "src",
+    "public"
+  ],
+  "engines": {
+    "node": ">=26"
+  },
   "scripts": {
     "test": "node --test",
     "start": "node src/server.js"
   },
-  "type": "module",
-  "private": true,
   "dependencies": {
     "@fingerprintjs/botd": "2.0.0",
     "@fingerprintjs/fingerprintjs": "5.3.0",

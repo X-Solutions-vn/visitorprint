@@ -1,2 +1,7 @@
 node_modules/
 *.db
+.gradle/
+build/
+local.properties
+.build/
+.swiftpm/

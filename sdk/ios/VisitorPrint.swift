@@ -1,5 +1,5 @@
 // visitorprint for iOS apps (README, Apps): posts identifierForVendor and the token of the last answer to /identify.
-// One file, iOS 15+, no dependencies: add it to the app target.
+// iOS 15+, no dependencies: the VisitorPrint product of this repository's Swift package (Package.swift).
 import Foundation
 import Security
 import UIKit

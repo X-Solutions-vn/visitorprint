@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createNetServer, BlockList, isIP } from 'node:net';
 import { TLSSocket, createSecureContext } from 'node:tls';
@@ -15,6 +16,8 @@ import { ja4 as getJa4 } from './ja4.js';
 import { ja4h as getJa4h, synReader } from './ja4plus.js';
 import { seal, signWebhook } from './seal.js';
 import { openGeo, openP0f } from './network.js';
+
+export { openStore, openPgStore, openGeo, openP0f };
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const require = createRequire(import.meta.url);
@@ -143,7 +146,9 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
   ja4plus = ja4plus && !hops;
   const syn = ja4plus ? synReader() : null;
   const rawSockets = new Set();
-  const server = createHttpServer(async (req, res) => {
+  // handler: for a Node backend to mount under a path of its own (Express: app.use('/fp', handler)), before any body parser.
+  // There the backend's server owns the sockets: no JA4 or JA4T of its own (fingerproxy or ja4Header give JA4).
+  const handler = async (req, res) => {
     const json = (status, value, headers = {}) => {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers });
       res.end(JSON.stringify(value));
@@ -258,7 +263,8 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
     } catch {
       if (!res.headersSent) json(500, { error: 'internal' }); else res.destroy();
     }
-  });
+  };
+  const server = createHttpServer(handler);
   server.on('clientError', (error, socket) => socket.destroy());
   if (syn && !tls) server.on('connection', socket => { socket.ja4t = syn.read(socket); });
   let front = null;
@@ -301,6 +307,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
   }
   return {
     server,
+    handler,
     listen(port = 0, host = '127.0.0.1') {
       const listener = front ?? server;
       return new Promise((resolve, reject) => {
@@ -326,7 +333,9 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
   };
 }
 
-if (import.meta.main) {
+// The command (npx visitorprint, node src/server.js). In a function, not top-level await, so a CommonJS backend can require() this
+// module.
+async function main() {
   const tls = process.env.TLS_KEY && process.env.TLS_CERT ? { key: await readFile(process.env.TLS_KEY), cert: await readFile(process.env.TLS_CERT) } : null;
   if (!process.env.TOKEN_SECRET || !process.env.API_KEY) {
     console.error('TOKEN_SECRET and API_KEY are required');
@@ -349,3 +358,5 @@ if (import.meta.main) {
   const { url } = await app.listen(Number(process.env.PORT ?? (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');
   console.log('visitorprint listening on ' + url);
 }
+
+if (import.meta.main) main();

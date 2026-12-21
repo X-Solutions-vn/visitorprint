@@ -1,2 +1,5 @@
 *.bin binary
 *.pem -text
+gradlew text eol=lf
+*.bat text eol=crlf
+*.jar binary

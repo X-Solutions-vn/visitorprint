@@ -1,15 +1,22 @@
-// Check for sdk/android/VisitorPrint.java on an Android phone, as an installed app or outside one. Built on the phone in Termux
-// from `apt download ecj dx aapt fmt libzopfli` and `dpkg-deb -x`, nothing installed ($R: the extracted usr directory):
-//   dalvikvm -cp $R/share/dex/ecj.jar org.eclipse.jdt.internal.compiler.batch.Main -proc:none -7 -cp $R/share/java/android.jar -d classes ../android/VisitorPrint.java Probe.java
+// Check for the visitorprint Android library (sdk/android) on an Android phone, as an installed app or outside one.
+// As an app taking the library from Maven, as a customer's app would: publish it (`./gradlew publishToMavenLocal` in
+// sdk/android), then an application module (com.android.application) with this file as a source,
+// implementation("vn.xsolutions.visitorprint:visitorprint:0.1.0"), mavenLocal() among its repositories and AndroidManifest.xml from here without
+// its uses-permission line (the library's manifest brings INTERNET). With the server reachable from the phone
+// (adb reverse tcp:8080 tcp:8080):
+//   adb install app-debug.apk
+//   adb shell am start -S -n vn.xsolutions.visitorprint.probe/vn.xsolutions.visitorprint.Probe --es endpoint http://127.0.0.1:8080 --es apiKey <key> --es label first
+//   adb logcat -s System.out
+// Without a PC toolchain, built on the phone in Termux from `apt download ecj dx aapt fmt libzopfli` and `dpkg-deb -x`,
+// nothing installed ($R: the extracted usr directory; $L: ../android/src/main/java/vn/xsolutions/visitorprint):
+//   dalvikvm -cp $R/share/dex/ecj.jar org.eclipse.jdt.internal.compiler.batch.Main -proc:none -7 -cp $R/share/java/android.jar -d classes $L/VisitorPrint.java Probe.java
 //   dalvikvm -cp $R/share/dex/dx.jar dx.dx.command.Main --dex --output=classes.dex classes
-// As an app, with the server reachable from the phone (adb reverse tcp:8080 tcp:8080). aapt and zipalign need
-// LD_LIBRARY_PATH=$R/lib; apksigner.jar (`apt download apksigner`) runs on the PC's Java with a key from openssl:
+// aapt and zipalign need LD_LIBRARY_PATH=$R/lib; apksigner.jar (`apt download apksigner`) runs on the PC's Java with a key
+// from openssl:
 //   openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=check -keyout key.pem -out cert.pem
 //   openssl pkcs8 -topk8 -nocrypt -outform DER -in key.pem -out key.pk8
 //   aapt package -M AndroidManifest.xml -I /system/framework/framework-res.apk -F probe.ap_ && aapt add probe.ap_ classes.dex
 //   zipalign -p 4 probe.ap_ probe.apk && java -jar apksigner.jar sign --key key.pk8 --cert cert.pem probe.apk && adb install probe.apk
-//   adb shell am start -S -n vn.xsolutions.visitorprint.probe/vn.xsolutions.visitorprint.Probe --es endpoint http://127.0.0.1:8080 --es apiKey <key> --es label first
-//   adb logcat -s System.out
 // Outside an app, with a made-up Android ID (Termux cannot read the real one), and plain instead of drm to fail MediaDrm as
 // a phone without Widevine would:
 //   API_KEY=<key> CLASSPATH=$PWD/classes.dex /system/bin/app_process64 / vn.xsolutions.visitorprint.Probe http://127.0.0.1:8080 token first <id> drm

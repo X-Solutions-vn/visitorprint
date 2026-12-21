@@ -4,7 +4,9 @@ Self-hosted visitor identification in the style of Fingerprint Pro, built from o
 FingerprintJS v5 and BotD (both MIT) in the browser, a JA4 TLS fingerprint taken from the raw ClientHello on the server
 (or HTTP/2 + JA4 from [fingerproxy](https://github.com/wi1dcard/fingerproxy), Apache-2.0, a separate binary), ASN data from MaxMind-format databases, VPN / Tor /
 hosting / iCloud Private Relay ranges from free IP lists, the TCP-stack OS from a [p0f](https://lcamtuf.coredump.cx/p0f3/) daemon,
-a persistent signed visitor ID, and fuzzy matching on the backend in SQLite or Postgres. Node 26 standard library (`node:sqlite`,
+a persistent signed visitor ID, and fuzzy matching on the backend in SQLite or Postgres. Packaged in three parts, as
+Fingerprint Pro is, with the server hosted by you: an npm package (the browser agent, the server and the backend calls), a
+Swift package for iOS apps and an Android library. Node 26 standard library (`node:sqlite`,
 `node:tls`) plus four MIT packages: the two FingerprintJS libraries, `mmdb-lib` and `pg`. Tested on Node 26 with Microsoft Edge 159, Brave 1.101,
 Firefox 159 and Playwright WebKit, and by hand on Safari 26.6.2 (macOS), iOS 26.5 Safari (Simulator), a physical iPhone (iOS 27.3 Safari)
 and an Android phone (Android 11: Chrome 159 and Mi Browser).
@@ -12,11 +14,24 @@ and an Android phone (Android 11: Chrome 159 and Mi Browser).
 ## Run
 
 ```sh
-npm install
+npm install <path or git URL of this repository>   # or, in a checkout: npm install
 TOKEN_SECRET=change-me API_KEY=change-me \
 TLS_KEY=key.pem TLS_CERT=cert.pem \
-node src/server.js            # https://0.0.0.0:8443, demo page at /
+npx visitorprint                   # in a checkout: node src/server.js; https://0.0.0.0:8443, demo page at /
 ```
+
+Or start it inside a Node backend (an ES module, or CommonJS with `require('visitorprint/server')`), with the variables below as
+options of `createServer`:
+
+```js
+import { createServer, openStore } from 'visitorprint/server';
+const fp = createServer({ store: openStore('visitorprint.db'), tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY });
+await fp.listen(8080, '0.0.0.0');                 // its own port, or mounted under a path of the backend's server:
+app.use('/fp', fp.handler);                       // Express, before any body parser; with node:http, cut /fp off req.url
+```
+
+Mounted, the backend's server owns the connections, so the server cannot read the TLS ClientHello itself: JA4 comes only from
+fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0f` come from `visitorprint/server` as well.
 
 | Variable | Meaning |
 | --- | --- |
@@ -49,6 +64,15 @@ const agent = await load();                       // behind a proxy: load({ endp
 const { requestId, visitorId, visitorFound, confidence, sealedResult } = await agent.get({ linkedId: 'order-42' });
 ```
 
+From the npm package, in a page built with a bundler, as with `@fingerprintjs/fingerprintjs-pro` (its other options, such as
+`apiKey` and `region`, are ignored). The agent still loads FingerprintJS and BotD from the server at `endpoint`, as
+Fingerprint's npm agent downloads its code (checked with esbuild and Vite, which leave those two imports alone):
+
+```js
+import FingerprintJS from 'visitorprint/agent';
+const agent = await FingerprintJS.load({ endpoint: '/fp' });
+```
+
 Optional `load({ frame: 'https://<another domain>/frame.html' })` turns on incognito detection for Chromium browsers:
 `public/frame.html` served from another site (a different registrable domain, e.g. this server under a second domain; see Incognito below).
 
@@ -56,17 +80,44 @@ The scripts go out with brotli or gzip and an ETag. Measured in Edge 159: a firs
 as before), a reload 0.6 KB (the page; the three scripts answer 304 Not Modified).
 
 Send only `requestId` (or `sealedResult`) to your backend and look the result up there. Never trust a `visitorId` sent by the browser.
+The backend calls carry the names of Fingerprint's Node Server API SDK v6 (`@fingerprintjs/fingerprintjs-pro-server-api`), which
+uses the same routes, with the server's URL in place of a region. The events are visitorprint's (below), flat
+(`event.visitorId`), not Fingerprint's (`event.products.identification.data.visitorId`):
+
+```js
+import { FingerprintJsServerApiClient, RequestError, unsealEventsResponse, isValidWebhookSignature } from 'visitorprint';
+const client = new FingerprintJsServerApiClient({ endpoint: 'https://your-site.example/fp', apiKey: process.env.API_KEY });
+const event = await client.getEvent(requestId);   // also updateEvent(body, requestId), searchEvents(filter),
+                                                  // getVisits(visitorId, { limit }), deleteVisitorData(visitorId)
+const sealed = await unsealEventsResponse(sealedResult, [{ key: Buffer.from(process.env.SEAL_KEY, 'base64'), algorithm: 'aes-256-gcm' }]);
+const valid = isValidWebhookSignature({ header: req.headers['fpjs-event-signature'], data: rawBody, secret });
+```
+
+A failed call throws `RequestError` (`statusCode`; `errorCode`: the server's `error`, such as `not_found` or
+`invalid_request`; `responseBody`), and `TooManyRequestsError` with `retryAfter` in seconds on a 429. Every entry point ships
+TypeScript types.
 
 ### Apps
 
-An app is identified by the IDs its platform keeps for it. `sdk/android/VisitorPrint.java` (API 21 and later) and
-`sdk/ios/VisitorPrint.swift` (iOS 15 and later) send them: one file each, no dependency, copied into the app.
+An app is identified by the IDs its platform keeps for it. Two libraries send them, without dependencies: one for Android
+(API 21 and later, `sdk/android`) and one for iOS (15 and later, the Swift package at the repository's root).
 
-```java
-VisitorPrint.Result r = VisitorPrint.identify(context, "https://your-site.example", "order-42"); // off the main thread; INTERNET permission
+Android: publish the library to a Maven repository (`./gradlew publishToMavenLocal` in `sdk/android`, or `publish` with a
+repository of your own added to `build.gradle.kts`) and add it to the app; its manifest brings the `INTERNET` permission.
+
+```kotlin
+dependencies { implementation("vn.xsolutions.visitorprint:visitorprint:0.1.0") }  // with mavenLocal() (or your repository) in the app's repositories
 ```
 
+```java
+VisitorPrint.Result r = VisitorPrint.identify(context, "https://your-site.example", "order-42"); // off the main thread
+```
+
+iOS: in Xcode, File > Add Package Dependencies with this repository's URL; in a package,
+`.package(url: "<this repository>", branch: "main")` and `.product(name: "VisitorPrint", package: "visitorprint")`.
+
 ```swift
+import VisitorPrint
 let r = try await VisitorPrint.identify(endpoint: URL(string: "https://your-site.example")!, linkedId: "order-42")
 ```
 
@@ -99,7 +150,8 @@ first unlock: `identify` then throws `VisitorPrint.Locked` rather than make a ne
   its own JSON can claim to be an app, as it can forge BotD's data).
 
 Measured on 2026-12-20 and 2026-12-21 with the checks in `sdk/check` (see Tests). On the Redmi Note 8 Pro (Android 11)
-`VisitorPrint.java` in an app installed with adb read the Widevine ID through `MediaDrm`: the first launch was `new`, the next
+`VisitorPrint.java` in an app installed with adb read the Widevine ID through `MediaDrm` (also once packaged: an app built with
+Gradle, taking the library from Maven, got `new`, then `stored`): the first launch was `new`, the next
 `stored`, also after an update installed over the app; after an uninstall and reinstall the same visitorId came back
 (`device`), also when the reinstalled app was signed with another key. On this phone each package gets its own MediaDrm ID:
 the same app under another package name, signed with the same key, sent another MediaDrm ID and the same Android ID, and the
@@ -359,9 +411,15 @@ from one /24 at once took 1.2 s (0.9 s before), from 300 /24s 0.2 s either way.
 download `extension1.txt.tar.gz` and `extension2.txt.tar.gz` from the FP-Stalker repository (AGPL-3.0; the data is not copied
 here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.85] [--wide 0.95]`
 (about 15 seconds on one PC).
-`sdk/check` holds the checks of the app SDKs, run by hand and not part of `npm test`: `Probe.java` with `AndroidManifest.xml`
-as an app built on an Android phone in Termux (or run there outside an app, with a made-up Android ID), and `Probe.swift` as
-an app on an iPhone or in the iOS Simulator. How to build and run each is at the top of the file.
+`test/client.test.js` checks the npm package through its names (`visitorprint`, `visitorprint/server`, `visitorprint/agent`): the server
+mounted under a path of a backend's own server, every client call against it with the errors it gets, sealed results with key
+rotation and the webhook's signature. Not part of `npm test`, the package was also installed from `npm pack` into an empty
+project: `npx visitorprint` served and identified, a strict TypeScript project type-checked against the shipped types, and esbuild
+and Vite bundled the agent leaving its two imports from the server alone.
+`sdk/check` holds the checks of the app libraries, run by hand: `Probe.java` with `AndroidManifest.xml` as an app built with
+Gradle 9.9 and the Android Gradle plugin 9.5 that takes the library from Maven, or on an Android phone in Termux (or run
+there outside an app, with a made-up Android ID), and `Probe.swift` as an app that takes the Swift package as a dependency
+(built with xtool for an iPhone) or in the iOS Simulator. How to build and run each is at the top of the file.
 
 ## Not covered (compared with Fingerprint Pro)
 
@@ -391,9 +449,11 @@ an app on an iPhone or in the iOS Simulator. How to build and run each is at the
   line. The paid GeoIP2 Anonymous-IP database was tried only with MaxMind's test file.
 - Fewer signals than the 100+ Fingerprint Pro states: on Edge 159 the agent sends 42 FingerprintJS components, 23 BotD
   checks and the phone screen; the server adds JA4, HTTP/2, header order, IP, ASN, country, IP lists and p0f.
-- The app SDKs (see Apps) send the device ID and the token, none of the other device signals Fingerprint's SDKs collect, and
-  are one file to copy, not a Maven or Swift package. The Android one ran on one phone in an app installed with adb, not
-  from Google Play; the iOS one on one iPhone (ad hoc install) and in the Simulator, not installed from the App Store.
+- The app libraries (see Apps) send the device ID and the token, none of the other device signals Fingerprint's SDKs
+  collect. Nothing is published to npm, Maven Central or a Swift package index: install from this repository (npm and
+  Swift package from its URL or path, the Android library through a Maven repository you publish it to). The Android one ran on
+  one phone in an app installed with adb, not from Google Play; the iOS one on one iPhone (ad hoc install) and in the
+  Simulator, not installed from the App Store, and its package was built for iOS with xtool, not run on a phone.
 - Smart signals are rules, not Fingerprint's trained models: anti-detect browsers patched in their engine replace no API in
   JavaScript and pass; a VM with GPU passthrough shows a real GPU and passes; `developerTools` is also `true` under automation
   (Playwright on Chromium and WebKit); `highActivity` uses a fixed threshold, not the customer's busiest 2%. No list ships for
