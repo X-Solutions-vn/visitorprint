@@ -165,7 +165,9 @@ the app); after a reinstall with the token deleted, `device` while another app o
 visitorId once every app of the vendor was removed, as Apple documents for `identifierForVendor`. On the iPhone that other
 app kept the ID only if it had been opened once: installed but never opened, three reinstalls out of three got a new
 visitorId (the Simulator kept it). Apple also warns that ad hoc and development installs can change the ID, so this may
-differ for apps from the App Store. By fingerprintjs-android's stability table the Android ID changes with a factory reset
+differ for apps from the App Store. Once packaged, an iPhone app taking the Swift package from a git URL (`branch: "main"`)
+got the same: `new`, `stored`, `device` with its token deleted, `stored` after an update and after a reinstall, one visitorId
+throughout, read back on the backend with `searchEvents` and `getVisits`. By fingerprintjs-android's stability table the Android ID changes with a factory reset
 and the MediaDrm ID usually does not, and both change when the app is repackaged; since Android 8 the Android ID also
 differs per signing key. Vendors report MediaDrm IDs shared by several devices of some makers, so a device ID is not proof
 on its own.
@@ -419,7 +421,7 @@ and Vite bundled the agent leaving its two imports from the server alone.
 `sdk/check` holds the checks of the app libraries, run by hand: `Probe.java` with `AndroidManifest.xml` as an app built with
 Gradle 9.9 and the Android Gradle plugin 9.5 that takes the library from Maven, or on an Android phone in Termux (or run
 there outside an app, with a made-up Android ID), and `Probe.swift` as an app that takes the Swift package as a dependency
-(built with xtool for an iPhone) or in the iOS Simulator. How to build and run each is at the top of the file.
+(built with xtool and run on an iPhone) or in the iOS Simulator. How to build and run each is at the top of the file.
 
 ## Not covered (compared with Fingerprint Pro)
 
@@ -453,7 +455,7 @@ there outside an app, with a made-up Android ID), and `Probe.swift` as an app th
   collect. Nothing is published to npm, Maven Central or a Swift package index: install from this repository (npm and
   Swift package from its URL or path, the Android library through a Maven repository you publish it to). The Android one ran on
   one phone in an app installed with adb, not from Google Play; the iOS one on one iPhone (ad hoc install) and in the
-  Simulator, not installed from the App Store, and its package was built for iOS with xtool, not run on a phone.
+  Simulator, not installed from the App Store.
 - Smart signals are rules, not Fingerprint's trained models: anti-detect browsers patched in their engine replace no API in
   JavaScript and pass; a VM with GPU passthrough shows a real GPU and passes; `developerTools` is also `true` under automation
   (Playwright on Chromium and WebKit); `highActivity` uses a fixed threshold, not the customer's busiest 2%. No list ships for
