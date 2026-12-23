@@ -15,18 +15,18 @@ const addColumns = (have, ifNotExists = '') => COLUMNS.filter(column => !have.in
 const INDEXES = ['visitor_id', 'ip_prefix', 'ja4', 'asn', 'wide_key', 'ip', 'linked_id', 'device_key', 'android_key'].map(column => `CREATE INDEX IF NOT EXISTS events_${column}_ts ON events (${column}, ts);`).join('') +
   'CREATE INDEX IF NOT EXISTS events_ts ON events (ts)';
 
-// Latest perVisitor ($5) in-filter events per visitor, at most limit ($6) rows. Visitors with an event sharing every heavy
+// Latest perVisitor ($5) in-filter events per visitor, at most limit ($6) rows. Join data last so window sorts carry only ids. Visitors with an event sharing every heavy
 // signal of the visit ($7, see matchKeys) rank first, then those seen on the same /24, the same ASN, the same JA4, then the
 // most recent. withWideKey keeps only events with the visit's browser and canvas ($8), through their index: for the lookup
 // by ASN or JA4, which a busy carrier or a browser version shares with far more visitors than the limit.
 // ponytail: limit counts rows, so at least limit/3 visitors are compared; more of them sharing every heavy signal (identical
 // machines) on one network are cut by recency.
 const candidatesSql = withWideKey =>
-  'SELECT visitor_id, data FROM (' +
-  ' SELECT visitor_id, data, ts, id, MAX(tier) OVER (PARTITION BY visitor_id) best, ROW_NUMBER() OVER (PARTITION BY visitor_id ORDER BY ts DESC, id DESC) rn FROM (' +
-  '  SELECT visitor_id, data, ts, id, COALESCE(CAST(heavy_key = $7 AS INTEGER), 0) * 8 + COALESCE(CAST(ip_prefix = $1 AS INTEGER), 0) * 4 + COALESCE(CAST(asn = $2 AS INTEGER), 0) * 2 + COALESCE(CAST(ja4 = $3 AS INTEGER), 0) tier' +
+  'SELECT e.visitor_id, e.data FROM (' +
+  ' SELECT visitor_id, id, ts, tier, MAX(tier) OVER (PARTITION BY visitor_id) best, ROW_NUMBER() OVER (PARTITION BY visitor_id ORDER BY ts DESC, id DESC) rn FROM (' +
+  '  SELECT visitor_id, id, ts, COALESCE(CAST(heavy_key = $7 AS INTEGER), 0) * 8 + COALESCE(CAST(ip_prefix = $1 AS INTEGER), 0) * 4 + COALESCE(CAST(asn = $2 AS INTEGER), 0) * 2 + COALESCE(CAST(ja4 = $3 AS INTEGER), 0) tier' +
   `  FROM events WHERE ${withWideKey ? 'wide_key = $8 AND ' : ''}ts >= $4 AND (ip_prefix = $1 OR asn = $2 OR ja4 = $3)) a) b` +
-  ' WHERE rn <= $5 ORDER BY best DESC, ts DESC, id DESC LIMIT $6';
+  ' JOIN events e ON e.id = b.id WHERE b.rn <= $5 ORDER BY b.best DESC, b.ts DESC, b.id DESC LIMIT $6';
 
 const SQL = {
   insert: 'INSERT INTO events (request_id, visitor_id, ts, ip_prefix, ja4, asn, wide_key, heavy_key, ip, linked_id, country, device_key, android_key, data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)',
@@ -120,7 +120,9 @@ async function searchEvents(all, { limit, match = null, maxScan = 5000, ...range
 const updated = (event, change) => event && Object.assign(event, change);
 
 export function openStore(file) {
-  const db = new DatabaseSync(file);
+  const db = new DatabaseSync(file, { timeout: 2000 });
+  // WAL lets readers coexist with server writes; another writer is waited out up to the timeout.
+  db.exec('PRAGMA journal_mode = WAL');
   db.exec(TABLE('INTEGER PRIMARY KEY'));
   db.exec(addColumns(db.prepare('PRAGMA table_info(events)').all().map(column => column.name)) + INDEXES);
   const prepare = sql => db.prepare(sql.replace(/\$(\d+)/g, '?$1'));

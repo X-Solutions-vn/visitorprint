@@ -10,8 +10,9 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
+import { setTimeout as wait } from 'node:timers/promises';
 import { openStore, openPgStore } from './store.js';
-import { identify, plainTag } from './identify.js';
+import { identify, ipPrefix, plainTag } from './identify.js';
 import { ja4 as getJa4 } from './ja4.js';
 import { ja4h as getJa4h, synReader } from './ja4plus.js';
 import { seal, signWebhook } from './seal.js';
@@ -89,17 +90,39 @@ export function searchOptions(params, now = Date.now()) {
   return options;
 }
 
-// Per IP: at most `limit` identify calls per window. In memory, per process.
+// Per IP (IPv6 per /64): at most `limit` identify calls per window. In memory, per process.
 // ponytail: fixed window, one Map; several processes each allow the limit. Move it to the edge (or Redis) when scaled out.
 function rateLimiter(limit, windowMs = 60000) {
   const hits = new Map();
   let windowStart = 0;
   return (ip, now = Date.now()) => {
     if (now - windowStart >= windowMs) { hits.clear(); windowStart = now; }
-    const count = (hits.get(ip) ?? 0) + 1;
-    hits.set(ip, count);
+    const key = typeof ip === 'string' && isIP(ip) === 6 && !/^::ffff:/i.test(ip) ? ipPrefix(ip) ?? ip : ip;
+    const count = (hits.get(key) ?? 0) + 1;
+    hits.set(key, count);
     return count <= limit;
   };
+}
+
+let waitingWebhooks = 0;
+
+export async function sendWebhook({ url, secret }, event, delays = [1000, 5000, 30000]) {
+  const body = JSON.stringify(event);
+  let reason;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const signature = signWebhook(body, secret);
+      const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'fpjs-event-signature': signature }, body, signal: AbortSignal.timeout(10000) });
+      const status = response.status;
+      await response.body?.cancel().catch(() => {});
+      if (response.ok) return;
+      reason = 'HTTP ' + status;
+    } catch (error) { reason = error.cause?.code ?? error.name; }
+    if (attempt >= delays.length || waitingWebhooks >= 1000) break;
+    waitingWebhooks++;
+    try { await wait(delays[attempt], undefined, { ref: false }); } finally { waitingWebhooks--; }
+  }
+  console.error('webhook: event ' + event.requestId + ' not delivered: ' + reason);
 }
 
 // Static files: brotli or gzip when the browser takes it, compressed once per version of each file and off the main thread
@@ -154,7 +177,10 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
       res.end(JSON.stringify(value));
     };
     try {
-      const pathname = new URL(req.url, 'http://x').pathname;
+      let requestUrl;
+      try { requestUrl = new URL(req.url, 'http://x'); } catch { json(400, { error: 'invalid_request', message: 'invalid path' }); return; }
+      if (req.url.startsWith('//')) { json(400, { error: 'invalid_request', message: 'invalid path' }); return; }
+      const pathname = requestUrl.pathname;
       if (req.method === 'POST' && pathname === '/identify') {
         const forwarded = hops && typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',').map(value => value.trim()).filter(Boolean) : [];
         const ip = forwarded.length ? forwarded[Math.max(0, forwarded.length - hops)] : (req.socket.fpRemoteAddress ?? req.socket.remoteAddress ?? null);
@@ -186,8 +212,8 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         const headers = { 'set-cookie': cookieName + '=' + encodeURIComponent(result.visitorToken) + '; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax' + (secure ? '; Secure' : '') };
         json(200, response, headers);
         if (webhook) {
-          const b = JSON.stringify(result.event);
-          fetch(webhook.url, { method: 'POST', headers: { 'content-type': 'application/json', 'fpjs-event-signature': signWebhook(b, webhook.secret) }, body: b }).catch(() => {});
+          // ponytail: retries live in memory and are lost when the process stops; the event itself stays in the store (GET /events/search); a durable queue when that is not enough.
+          sendWebhook(webhook, result.event);
         }
         return;
       }
@@ -198,8 +224,9 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         const expected = Buffer.from(apiKey);
         if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) { json(403, { error: 'forbidden' }); return; }
         const [, kind, rawId] = api;
-        const id = decodeURIComponent(rawId);
-        const params = new URL(req.url, 'http://x').searchParams;
+        let id;
+        try { id = decodeURIComponent(rawId); } catch { json(400, { error: 'invalid_request', message: 'invalid path' }); return; }
+        const params = requestUrl.searchParams;
         const route = req.method + ' ' + kind + (kind === 'events' && rawId === 'search' ? ' search' : '');
         if (route === 'GET events search') {
           const options = searchOptions(params);

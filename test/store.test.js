@@ -61,6 +61,25 @@ test('file database retains data after reopen', () => {
   finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
+test('file database uses WAL and saves while another connection reads', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'visitorprint-store-')); const file = path.join(dir, 'events.sqlite');
+  let reader;
+  try {
+    const store = openStore(file);
+    try {
+      store.saveEvent(ev({ requestId: 'wal' }));
+      reader = new DatabaseSync(file);
+      reader.exec('BEGIN');
+      reader.prepare('SELECT * FROM events').all();
+      store.saveEvent(ev({ requestId: 'during-read' }));
+      assert.equal(reader.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+    } finally { store.close(); }
+  } finally {
+    if (reader) { reader.exec('ROLLBACK'); reader.close(); }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('velocity counts the events and distinct values of a visitor, an IP and a linkedId over 5 minutes, an hour and a day', () => {
   const store = openStore(':memory:');
   try {

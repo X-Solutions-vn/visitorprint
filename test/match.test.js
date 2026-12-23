@@ -1,15 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { signalsFrom, similarity, bestMatch } from '../src/match.js';
+import { signalsFrom, similarity, bestMatch, MIN_OVERLAP } from '../src/match.js';
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/edge-identify-body.json', import.meta.url), 'utf8'));
 const ja4 = 't13d1516h2_8daaf6152771_02713d6af862';
 const userAgent = fixture.botd.userAgent.value;
 const base = signalsFrom({ components: fixture.components, ja4, userAgent });
 test('signalsFrom hashes components and ignores durations', () => {
-  assert.deepEqual(Object.keys(signalsFrom({ components: { a: null, b: 'str', c: { value: null }, d: { error: 'e' }, e: { value: 0 } } })), ['c', 'e']);
+  assert.deepEqual(Object.keys(signalsFrom({ components: { canvas: null, audio: 'str', webGlBasics: { value: null }, webGlExtensions: { error: 'e' }, fonts: { value: 0 } } })), ['webGlBasics', 'fonts']);
   assert.deepEqual(signalsFrom({ components: null, ja4: null, userAgent: '' }), {});
   assert.equal(Object.keys(base).length, 39);
+  assert.deepEqual(signalsFrom({ components: { ja4: { value: 1 }, constructor: { value: 1 } } }), {});
+  assert.equal('phoneScreen' in signalsFrom({ components: { phoneScreen: { value: '402' } } }), true);
   assert.ok(Object.values(base).every(v => /^[0-9a-f]{12}$/.test(v)));
   const changed = structuredClone(fixture.components);
   for (const c of Object.values(changed)) if (c && typeof c === 'object') c.duration = 999;
@@ -29,7 +31,12 @@ test('similarity weighted formula and fixture mutations', () => {
   assert.ok(similarity(base,mutate(['canvas','webGlBasics','webGlExtensions','audio','fonts','fontPreferences'])) < .85);
   assert.ok(similarity(base,signalsFrom({components:fixture.components,ja4:ja4+'x',userAgent:userAgent.replace('159','160')})) >= .85);
 });
-test('bestMatch threshold and tie order', () => {
+test('bestMatch threshold, overlap and tie order', () => {
+  assert.equal(MIN_OVERLAP, 0.7);
+  const full = { canvas: 'c', webGlBasics: 'w', audio: 'a' };
+  assert.deepEqual(bestMatch(full, [{ visitorId: 'enough', signals: { canvas: 'c', webGlBasics: 'w' } }]), { visitorId: 'enough', score: 1 });
+  assert.deepEqual(bestMatch(full, [{ visitorId: 'too-sparse', signals: { canvas: 'c', audio: 'a' } }]), { visitorId: null, score: 0 });
+  assert.deepEqual(bestMatch(full, [{ visitorId: 'sparse', signals: { canvas: 'c' } }, { visitorId: 'full', signals: full }]), { visitorId: 'full', score: 1 });
   const s={canvas:'x'};
   assert.deepEqual(bestMatch(s,[]),{visitorId:null,score:0});
   assert.deepEqual(bestMatch(s,[{visitorId:'a',signals:s},{visitorId:'b',signals:s}]),{visitorId:'a',score:1});

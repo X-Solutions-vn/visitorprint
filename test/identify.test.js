@@ -46,6 +46,25 @@ test('BotD detection and tampering', () => {
   assert.deepEqual(checkTampering({ components: { platform: { value: 'Linux armv8l' } }, botd: {}, userAgent: mac, ja4: null, bot: notDetected }).reasons, ['platform_mismatch']);
 });
 
+test('overlap rejects guessed signals but keeps returning visits missing WebGL and audio', async () => {
+  const store = openStore(':memory:');
+  try {
+    const visit = async (components, t) => (await identify({ store, body: { components }, ip: '203.0.113.7', userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now: now + t })).event;
+    const victim = await visit(structuredClone(fixture.components), 0);
+    const madeUp = Object.fromEntries(Array.from({ length: 10 }, (_, i) => ['junk' + i, { value: i }]));
+    for (const attacker of [madeUp, Object.fromEntries(['localStorage', 'cookiesEnabled', 'platform', 'timezone'].map(name => [name, fixture.components[name]]))]) {
+      const event = await visit(attacker, attacker === madeUp ? 1 : 2);
+      assert.notEqual(event.visitorId, victim.visitorId);
+    }
+    const sparse = structuredClone(fixture.components);
+    delete sparse.webGlBasics;
+    delete sparse.webGlExtensions;
+    delete sparse.audio;
+    const returning = await visit(sparse, 3);
+    assert.equal(returning.visitorId, victim.visitorId);
+  } finally { store.close(); }
+});
+
 test('fuzzy match compares the last 3 visits of a candidate, not only the latest', async () => {
   const store = openStore(':memory:');
   try {

@@ -39,7 +39,7 @@ fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0
 | `API_KEY` (required) | value of the `Auth-API-Key` header for the Server API |
 | `TLS_KEY`, `TLS_CERT` | PEM files. With TLS the server reads the ClientHello itself and records JA4; without it, plain HTTP on 8080 |
 | `SEAL_KEY` | base64 32-byte AES key: the browser gets an encrypted `sealedResult` (Fingerprint Pro format) |
-| `WEBHOOK_URL`, `WEBHOOK_SECRET` | POST every event, signed `fpjs-event-signature: v1=<hmac-sha256>` |
+| `WEBHOOK_URL`, `WEBHOOK_SECRET` | POST every event, signed `fpjs-event-signature: v1=<hmac-sha256>`; a delivery that fails (no 2xx within 10 s) is retried after 1, 5 and 30 s, then logged. Retries are kept in memory: a restart loses them, the event stays in the store |
 | `TRUST_PROXY=n` | `n` reverse proxies sit in front: the client IP is the `n`-th `X-Forwarded-For` entry from the right (1 behind Cloudflare or a cloudflared tunnel) |
 | `FINGERPROXY=1` | behind fingerproxy: JA4 from `X-JA4-Fingerprint`, HTTP/2 fingerprint from `X-HTTP2-Fingerprint` (implies one proxy) |
 | `JA4_HEADER` | with `TRUST_PROXY`, the header the edge puts the client's JA4 in; name only one the edge always overwrites (see Network signals). Unset: no JA4 header is read |
@@ -48,8 +48,8 @@ fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0
 | `P0F_SOCKET` | API socket of a p0f 3 daemon on this host (`p0f -i <iface> -s /run/p0f.sock`, as root, Linux only) |
 | `JA4PLUS=1` | record `ja4h` and, on Linux, `ja4t` (FoxIO License 1.1: non-commercial use only, see Network signals). Not behind a proxy |
 | `DATABASE_URL` | `postgres://user:password@host:5432/db`: keep events in Postgres (the table is created on start), so several server processes can share them. Without it, SQLite |
-| `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db` (SQLite, one process), 8443/8080, `0.0.0.0` |
-| `RATE_LIMIT` | identify calls per minute per client IP; past it `429` with `retry-after: 60`. Unset or 0: no limit |
+| `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db` (SQLite, one process), 8443/8080, `0.0.0.0`. SQLite runs in WAL mode: keep the file on a local disk, and back it up with its -wal file or with sqlite3 .backup |
+| `RATE_LIMIT` | identify calls per minute per client IP (an IPv6 /64 counts as one); past it `429` with `retry-after: 60`. Unset or 0: no limit |
 | `HIGH_ACTIVITY` | more events of one visitor in 24 hours than this sets `highActivity` (default 100, at most 10,000: past that the day is not counted; 0 turns it off) |
 | `RETENTION_DAYS` | events older than this are deleted at start and every hour. Unset: kept |
 
@@ -195,7 +195,7 @@ The write and search calls follow Fingerprint's Server API v3:
   `suspect`, `min_suspect_score`, and `true` or `false` for `vpn`, `virtual_machine`, `tampering`, `anti_detect_browser`,
   `incognito`, `privacy_settings`, `ip_blocklist`, `datacenter`, `developer_tools` and `proxy` (events without that signal
   are left out). Newest first; the answer's `paginationKey` is the next page's `pagination_key`. A bad parameter gets
-  `400 {"error":"invalid_request","message":…}` with Fingerprint's message (`invalid limit`, `invalid ip address`, …).
+  `400 {"error":"invalid_request","message":…}` with Fingerprint's message (`invalid limit`, `invalid ip address`, …). A path that cannot be decoded gets `400 invalid_request`.
 - `PUT /events/<requestId>` with any of `linkedId` (up to 256 characters), `tag` (an object, up to 16 KB) and `suspect`
   (a boolean, for the `suspect` filter) changes an event up to 10 days old: `200 {}`; another key or type `400`; an unknown
   or older event `404`.
@@ -208,7 +208,7 @@ The write and search calls follow Fingerprint's Server API v3:
    An app without its token is found by its device ID (`method: device`, see Apps) and goes no further.
 2. **Fuzzy match.** With no token: candidates are visitors seen in the last 30 days from the same IPv4 /24 (IPv6 /64), the same
    ASN or the same stable JA4. Each signal is hashed; similarity is the weighted share of equal signals (canvas, WebGL, audio
-   and fonts weigh most; timezone, language and screen weigh little). The best of each candidate's last 3 matching visits
+   and fonts weigh most; timezone, language and screen weigh little). Only signals both visits have are compared, so both must share at least 70% (by weight) of the richer visit’s signals, else a visit sending two or three guessable signals would match anyone on its /24; component names other than FingerprintJS’s own and `phoneScreen` are ignored. The best of each candidate's last 3 matching visits
    counts. Another browser family, or a phone of another screen width, never matches. For Brave (named in its client hints;
    its User-Agent is Chrome's) the signals it randomises per session are left out: canvas, audio, plugins, CPU count and
    memory. A candidate from the same /24 needs a
@@ -239,10 +239,10 @@ in an incognito window or after clearing site data. Shares of the 22,667 visits 
 | Candidates and bars | Same visitorId | Another browser's | New visitorId | First visits merged | visitorIds per browser |
 | --- | --- | --- | --- | --- | --- |
 | Same /24 only (no JA4), 0.85 | 71.3% | 1.5% | 27.2% | 2.5% | 4.65 |
-| Same /24, ASN or JA4, all at 0.85 | 78.1% | 8.9% | 13.1% | 12.1% | 2.91 |
-| **Same /24 at 0.85, ASN or JA4 only at 0.95 (default)** | **80.3%** | **1.7%** | 18.0% | 3.3% | 3.50 |
-| Same /24 at 0.85, ASN or JA4 only at 0.90 | 81.2% | 4.5% | 14.3% | 6.4% | 3.04 |
-| Same /24 at 0.80, ASN or JA4 only at 0.95 | 81.5% | 1.7% | 16.8% | 3.4% | 3.34 |
+| Same /24, ASN or JA4, all at 0.85 | 77.6% | 9.3% | 13.0% | 12.7% | 2.91 |
+| **Same /24 at 0.85, ASN or JA4 only at 0.95 (default)** | **80.3%** | **1.7%** | 18.0% | 3.4% | 3.50 |
+| Same /24 at 0.85, ASN or JA4 only at 0.90 | 81.2% | 4.6% | 14.2% | 6.5% | 3.04 |
+| Same /24 at 0.80, ASN or JA4 only at 0.95 | 81.5% | 1.8% | 16.7% | 3.6% | 3.34 |
 
 Candidates from other networks are looked up by browser and canvas in every row, as the server does.
 "First visits merged" is the share of 2,273 first visits (or returns after 30+ days) given an existing browser's ID. For
@@ -465,6 +465,7 @@ there outside an app, with a made-up Android ID), and `Probe.swift` as an app th
   nothing (there is no list of good bots).
 - The rate limit is in memory with a fixed one-minute window, per server process: behind several processes each allows the
   limit. Visitors behind one NAT share it.
+- Signals come from the browser and can be forged: someone who copies a visitor’s real signals on the same /24 gets its visitorId, so treat `method: fuzzy` as a hint, not as proof of identity, and act on `requestId` once, checking the event’s `timestamp`, in the backend.
 - A database from an older version gets the new columns when it opens, without backfill: its older events are candidates
   only on their own /24, and count in velocity and search only by visitor and time, until they age out.
 - JA4H and JA4T are off by default for their licence (see Network signals) and JA4T needs Linux. JA4S is not computed: it

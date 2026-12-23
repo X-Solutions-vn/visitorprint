@@ -7,7 +7,7 @@ import { connect } from 'node:net';
 import { createHmac, randomBytes } from 'node:crypto';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { openStore } from '../src/store.js';
-import { createServer } from '../src/server.js';
+import { createServer, sendWebhook } from '../src/server.js';
 import { unseal } from '../src/seal.js';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/edge-identify-body.json', import.meta.url), 'utf8'));
@@ -203,6 +203,58 @@ test('rate limit: identify calls per IP per minute', async t => {
   const limited = await post('192.0.2.1');
   assert.deepEqual([JSON.parse(limited.body), limited.headers['retry-after']], [{ error: 'too_many_requests' }, '60']);
   assert.equal((await call(url + '/events/search?limit=1', { headers: { 'auth-api-key': apiKey } })).status, 200, 'the Server API is not limited');
+});
+
+test('IPv6 rate limit groups /64; IPv4-mapped addresses stay per address', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: true, rateLimit: 2 });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  const post = ip => call(url + '/identify', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': ip }, data: JSON.stringify(fixture) });
+  const statuses = [];
+  for (const ip of ['2001:db8:1:2::1', '2001:DB8:1:2::2', '2001:db8:1:2:9::3', '2001:db8:1:3::1']) statuses.push((await post(ip)).status);
+  assert.deepEqual(statuses, [200, 200, 429, 200]);
+  for (const ip of ['::ffff:192.0.2.1', '::ffff:192.0.2.2', '::ffff:192.0.2.3']) assert.equal((await post(ip)).status, 200);
+});
+
+test('malformed API paths return 400 after API key check', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  assert.equal((await call(url + '/events/%zz', { headers: { 'auth-api-key': apiKey } })).status, 400);
+  assert.equal((await call(url + '/events/%zz')).status, 403);
+  const invalid = await call(url + '//');
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(JSON.parse(invalid.body), { error: 'invalid_request', message: 'invalid path' });
+});
+
+test('webhook retries failed deliveries and logs once after final failure', async t => {
+  let deliveries = 0;
+  const receiver = createHttpServer((req, res) => { deliveries++; res.statusCode = deliveries === 1 ? 503 : 200; res.end(); });
+  await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => receiver.close(resolve)));
+  await sendWebhook({ url: 'http://127.0.0.1:' + receiver.address().port, secret: 'hook-secret' }, { requestId: 'retry' }, [1, 1]);
+  assert.equal(deliveries, 2);
+  deliveries = 0;
+  receiver.removeAllListeners('request');
+  receiver.on('request', (req, res) => { deliveries++; res.statusCode = 500; res.end(); });
+  const log = t.mock.method(console, 'error');
+  await sendWebhook({ url: 'http://127.0.0.1:' + receiver.address().port, secret: 'hook-secret' }, { requestId: 'failed' }, [1, 1]);
+  assert.equal(deliveries, 3);
+  assert.equal(log.mock.calls.length, 1);
+  assert.match(log.mock.calls[0].arguments[0], /webhook: event failed not delivered: HTTP 500/);
+  const keepAlive = setInterval(() => {}, 1000);
+  try {
+    log.mock.resetCalls();
+    await sendWebhook({ url: 'http://user:password@127.0.0.1:' + receiver.address().port, secret: 'hook-secret' }, { requestId: 'credentials' }, [1]);
+    assert.equal(log.mock.calls.length, 1);
+    assert.doesNotMatch(log.mock.calls[0].arguments[0], /password/);
+    log.mock.resetCalls();
+    await sendWebhook({ url: 'http://127.0.0.1:' + receiver.address().port }, { requestId: 'no-secret' }, [1]);
+    assert.equal(log.mock.calls.length, 1);
+    assert.match(log.mock.calls[0].arguments[0], /webhook: event no-secret not delivered: TypeError/);
+  } finally { clearInterval(keepAlive); }
 });
 
 test('static files: brotli or gzip as accepted, an ETag, and 304 for a returning page', async t => {

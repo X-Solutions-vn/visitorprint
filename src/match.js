@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { ja4Stable } from './ja4.js';
+import { sources } from '@fingerprintjs/fingerprintjs';
 
 export const WEIGHTS = {
   canvas: 10, webGlBasics: 10, webGlExtensions: 6, audio: 8, fonts: 8,
@@ -11,17 +12,22 @@ export const WEIGHTS = {
 // Hard gates: another browser family, or a phone with another screen width, is another device whatever else matches.
 const GATES = ['uaFamily', 'phoneScreen'];
 export const THRESHOLD = 0.85;
+// The share of the richer side's total weight that both sides must have, since similarity() compares only shared signals. A browser missing WebGL and audio still shares 0.79 of its signals.
+export const MIN_OVERLAP = 0.7;
 // For candidates from another network that share only the ASN or the JA4 with the visitor (thousands of browsers do).
 export const WIDE_THRESHOLD = 0.95;
 // Brave randomises these per site and session (measured on Brave 1.101: they change in every new profile and private window,
 // leaving a similarity of 0.76), so they are left out for it. Its User-Agent is Chrome's; its client hints name it.
 const BRAVE_RANDOMISED = new Set(['canvas', 'audio', 'plugins', 'hardwareConcurrency', 'deviceMemory']);
+const COMPONENT_NAMES = new Set([...Object.keys(sources), 'phoneScreen']);
 function h12(s) { return createHash('sha256').update(s).digest('hex').slice(0, 12); }
 export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } = {}) {
   const signals = {};
   const brave = Array.isArray(components?.userAgentData?.value?.brands) && components.userAgentData.value.brands.includes('Brave');
   if (components && typeof components === 'object') {
     for (const [name, component] of Object.entries(components)) {
+      // Client-chosen names would be stored without limit and could stand for server signals such as ja4.
+      if (!COMPONENT_NAMES.has(name)) continue;
       if (brave && BRAVE_RANDOMISED.has(name)) continue;
       if (component !== null && typeof component === 'object' && Object.hasOwn(component, 'value') && component.value !== undefined) signals[name] = h12(JSON.stringify(component.value));
     }
@@ -56,6 +62,15 @@ export function similarity(a, b) {
 export function bestMatch(signals, candidates, threshold = THRESHOLD) {
   let visitorId = null, score = 0;
   for (const candidate of candidates) {
+    let shared = 0, visitTotal = 0, candidateTotal = 0;
+    for (const key of Object.keys(signals)) {
+      const weight = WEIGHTS[key] ?? 1;
+      visitTotal += weight;
+      if (Object.hasOwn(candidate.signals, key)) shared += weight;
+    }
+    for (const key of Object.keys(candidate.signals)) candidateTotal += WEIGHTS[key] ?? 1;
+    const overlap = Math.max(visitTotal, candidateTotal) ? shared / Math.max(visitTotal, candidateTotal) : 0;
+    if (overlap < MIN_OVERLAP) continue;
     const candidateScore = similarity(signals, candidate.signals);
     if (visitorId === null || candidateScore > score) { score = candidateScore; visitorId = candidate.visitorId; }
   }
