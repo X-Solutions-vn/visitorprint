@@ -28,6 +28,7 @@ export interface ServerOptions {
   geo?: Geo | null;
   p0f?: P0f | null;
   cookieName?: string;
+  /** Identify calls per minute per client IP; default 600, 0 = no limit. */
   rateLimit?: number;
   highActivity?: number;
   ja4plus?: boolean;

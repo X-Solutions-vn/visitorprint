@@ -4,6 +4,8 @@ import { signalsFrom, bestMatch, matchKeys, THRESHOLD, WIDE_THRESHOLD } from './
 import { detectVpn, ipv6Groups } from './network.js';
 
 export const MIN_SIGNALS = 10;
+// Mark fuzzy ancestry inside the signed ID so copying the token cannot turn similarity into proof.
+const FUZZY_MARK = '.f';
 
 export function ipPrefix(ip) {
   if (typeof ip !== 'string' || !ip) return null;
@@ -171,16 +173,20 @@ export function identify(options) {
 
 // The store may be synchronous (SQLite) or return promises (Postgres); every call is awaited.
 // highActivity: more events of the visitor in 24 hours than this flags it (Fingerprint flags its customer's top 2%); 0 = off.
-async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, highActivity = 100 }) {
+async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, highActivity = 100, webhookDue = null }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
   const signals = signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
   const prefix = ipPrefix(ip);
   const tokens = [cookieToken, ...(Array.isArray(body.stored) ? body.stored : [])].filter(token => typeof token === 'string').slice(0, 5);
-  let visitorId = null, method, score;
+  let visitorId = null, method, score, fuzzyToken = false;
   for (const token of tokens) {
     const id = verifyToken(token, tokenSecret);
-    if (id && await store.visitorExists(id)) {
-      visitorId = id;
+    const marked = id?.endsWith(FUZZY_MARK) ?? false;
+    const candidateId = marked ? id.slice(0, -FUZZY_MARK.length) : id;
+    // Tokens from before fuzzy ancestry was marked have no suffix and count as verified.
+    if (candidateId && await store.visitorExists(candidateId)) {
+      visitorId = candidateId;
+      fuzzyToken = marked;
       method = 'stored';
       score = 1;
       break;
@@ -202,7 +208,8 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       // numerous, so they must look almost identical (see bench/fpstalker.mjs). The best score that passes its bar wins.
       // Not for phones and tablets: every unit of a model looks the same (one GPU, font set and screen; iOS Safari skips
       // canvas and audio), so that would merge strangers with the same model on one carrier, or anywhere through the JA4
-      // (one per OS and browser version). They rely on the stored ID and their own network. Tablets showing the desktop
+      // (one per OS and browser version). On one /24 of a carrier or office, strangers with the same model would merge;
+      // phones behind one NAT address still do. They rely on the stored ID and their own network. Tablets showing the desktop
       // site send a desktop User-Agent with a touch screen: iPadOS Safari a Mac one (Macs report no touch points), Android
       // Chrome a Linux one (a Linux laptop with a touch screen counts too).
       const ua = userAgent ?? '';
@@ -210,7 +217,7 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       const since = now - candidateDays * 86400000;
       const { wideKey, heavyKey } = matchKeys(signals);
       const [nearCandidates, wideCandidates] = await Promise.all([
-        store.candidates({ ipPrefix: prefix, ja4: null, since, perVisitor: 3, heavyKey }),
+        store.candidates({ ...(handheld && prefix?.includes('.') ? { ip } : { ipPrefix: prefix }), ja4: null, since, perVisitor: 3, heavyKey }),
         handheld ? [] : store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3, heavyKey, wideKey }),
       ]);
       const near = bestMatch(signals, nearCandidates, threshold);
@@ -237,6 +244,7 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     visitorFound: method !== 'new',
     method,
     confidence: { score: Math.round(score * 1000) / 1000 },
+    verified: method !== 'fuzzy' && !fuzzyToken,
     timestamp: now,
     ip: ip ?? null,
     ipPrefix: prefix,
@@ -265,6 +273,6 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     signals,
   };
   event.suspectScore = { result: suspectScore(event) };
-  await store.saveEvent(event);
-  return { event, visitorToken: signToken(visitorId, tokenSecret) };
+  await store.saveEvent(event, webhookDue);
+  return { event, visitorToken: signToken(visitorId + (event.verified ? '' : FUZZY_MARK), tokenSecret) };
 }

@@ -61,6 +61,37 @@ test('file database retains data after reopen', () => {
   finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
 
+test('webhook delivery leases, counts attempts and persists with its event', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'visitorprint-store-')); const file = path.join(dir, 'events.sqlite');
+  try {
+    const first = openStore(file);
+    first.saveEvent(ev({ requestId: 'pending' }), 100);
+    first.saveEvent(ev({ requestId: 'none' }));
+    first.close();
+    const store = openStore(file);
+    try {
+      assert.deepEqual(store.dueWebhooks(99, 500, 10), []);
+      assert.deepEqual(store.dueWebhooks(100, 500, 10), [{ event: ev({ requestId: 'pending' }), tries: 0 }]);
+      assert.deepEqual(store.dueWebhooks(100, 500, 10), []);
+      assert.deepEqual(store.dueWebhooks(500, 900, 10), [{ event: ev({ requestId: 'pending' }), tries: 0 }]);
+      store.setWebhook('pending', 1000);
+      assert.deepEqual(store.dueWebhooks(1000, 2000, 10), [{ event: ev({ requestId: 'pending' }), tries: 1 }]);
+      store.setWebhook('pending', null);
+      assert.deepEqual(store.dueWebhooks(2000, 3000, 10), []);
+    } finally { store.close(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('candidates look up exact IP addresses', () => {
+  const store = openStore(':memory:');
+  try {
+    store.saveEvent(ev({ requestId: 'ip1', visitorId: 'one', ip: '203.0.113.7' }));
+    store.saveEvent(ev({ requestId: 'ip2', visitorId: 'two', ip: '203.0.113.9' }));
+    assert.deepEqual(store.candidates({ ip: '203.0.113.7', since: 0 }), [{ visitorId: 'one', signals: { k: 'value' } }]);
+    assert.deepEqual(store.candidates({ ip: null, since: 0 }), []);
+  } finally { store.close(); }
+});
+
 test('file database uses WAL and saves while another connection reads', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'visitorprint-store-')); const file = path.join(dir, 'events.sqlite');
   let reader;

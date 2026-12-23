@@ -9,11 +9,14 @@ import { matchKeys } from './match.js';
 // ponytail: no backfill. Older events keep those columns empty: they are candidates only on their own /24 (wide_key,
 // heavy_key), count in velocity and search only by visitor and time (ip, linked_id, country) and, from apps, are not found
 // by their Android ID (android_key), until they age out.
+// A pending delivery lives with its event: one INSERT saves both, and deleting a visitor deletes it too. webhook_due is the
+// next send time in ms (NULL means none); webhook_tries is attempts so far (NULL means zero).
 const TABLE = id => `CREATE TABLE IF NOT EXISTS events (id ${id}, request_id TEXT NOT NULL UNIQUE, visitor_id TEXT NOT NULL, ts BIGINT NOT NULL, ip_prefix TEXT, ja4 TEXT, asn BIGINT, data TEXT NOT NULL);`;
-const COLUMNS = ['wide_key TEXT', 'heavy_key TEXT', 'ip TEXT', 'linked_id TEXT', 'country TEXT', 'device_key TEXT', 'android_key TEXT'];
+const COLUMNS = ['wide_key TEXT', 'heavy_key TEXT', 'ip TEXT', 'linked_id TEXT', 'country TEXT', 'device_key TEXT', 'android_key TEXT', 'webhook_due BIGINT', 'webhook_tries INTEGER'];
 const addColumns = (have, ifNotExists = '') => COLUMNS.filter(column => !have.includes(column.split(' ')[0])).map(column => `ALTER TABLE events ADD COLUMN ${ifNotExists}${column};`).join('');
 const INDEXES = ['visitor_id', 'ip_prefix', 'ja4', 'asn', 'wide_key', 'ip', 'linked_id', 'device_key', 'android_key'].map(column => `CREATE INDEX IF NOT EXISTS events_${column}_ts ON events (${column}, ts);`).join('') +
-  'CREATE INDEX IF NOT EXISTS events_ts ON events (ts)';
+  'CREATE INDEX IF NOT EXISTS events_ts ON events (ts);' +
+  'CREATE INDEX IF NOT EXISTS events_webhook_due ON events (webhook_due) WHERE webhook_due IS NOT NULL';
 
 // Latest perVisitor ($5) in-filter events per visitor, at most limit ($6) rows. Join data last so window sorts carry only ids. Visitors with an event sharing every heavy
 // signal of the visit ($7, see matchKeys) rank first, then those seen on the same /24, the same ASN, the same JA4, then the
@@ -21,21 +24,24 @@ const INDEXES = ['visitor_id', 'ip_prefix', 'ja4', 'asn', 'wide_key', 'ip', 'lin
 // by ASN or JA4, which a busy carrier or a browser version shares with far more visitors than the limit.
 // ponytail: limit counts rows, so at least limit/3 visitors are compared; more of them sharing every heavy signal (identical
 // machines) on one network are cut by recency.
-const candidatesSql = withWideKey =>
+const candidatesSql = (withWideKey, networkColumn = 'ip_prefix') =>
   'SELECT e.visitor_id, e.data FROM (' +
   ' SELECT visitor_id, id, ts, tier, MAX(tier) OVER (PARTITION BY visitor_id) best, ROW_NUMBER() OVER (PARTITION BY visitor_id ORDER BY ts DESC, id DESC) rn FROM (' +
-  '  SELECT visitor_id, id, ts, COALESCE(CAST(heavy_key = $7 AS INTEGER), 0) * 8 + COALESCE(CAST(ip_prefix = $1 AS INTEGER), 0) * 4 + COALESCE(CAST(asn = $2 AS INTEGER), 0) * 2 + COALESCE(CAST(ja4 = $3 AS INTEGER), 0) tier' +
-  `  FROM events WHERE ${withWideKey ? 'wide_key = $8 AND ' : ''}ts >= $4 AND (ip_prefix = $1 OR asn = $2 OR ja4 = $3)) a) b` +
+  `  SELECT visitor_id, id, ts, COALESCE(CAST(heavy_key = $7 AS INTEGER), 0) * 8 + COALESCE(CAST(${networkColumn} = $1 AS INTEGER), 0) * 4 + COALESCE(CAST(asn = $2 AS INTEGER), 0) * 2 + COALESCE(CAST(ja4 = $3 AS INTEGER), 0) tier` +
+  `  FROM events WHERE ${withWideKey ? 'wide_key = $8 AND ' : ''}ts >= $4 AND (${networkColumn} = $1 OR asn = $2 OR ja4 = $3)) a) b` +
   ' JOIN events e ON e.id = b.id WHERE b.rn <= $5 ORDER BY b.best DESC, b.ts DESC, b.id DESC LIMIT $6';
 
 const SQL = {
-  insert: 'INSERT INTO events (request_id, visitor_id, ts, ip_prefix, ja4, asn, wide_key, heavy_key, ip, linked_id, country, device_key, android_key, data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)',
+  insert: 'INSERT INTO events (request_id, visitor_id, ts, ip_prefix, ja4, asn, wide_key, heavy_key, ip, linked_id, country, device_key, android_key, data, webhook_due) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)',
+  dueWebhooks: 'UPDATE events SET webhook_due = $2 WHERE webhook_due <= $1 AND id IN (SELECT id FROM events WHERE webhook_due <= $1 ORDER BY webhook_due, id LIMIT $3) RETURNING data, webhook_tries',
+  setWebhook: 'UPDATE events SET webhook_due = $2, webhook_tries = COALESCE(webhook_tries, 0) + 1 WHERE request_id = $1',
   event: 'SELECT data FROM events WHERE request_id = $1',
   visitor: 'SELECT 1 FROM events WHERE visitor_id = $1 LIMIT 1',
   device: 'SELECT visitor_id FROM events WHERE device_key = $1 ORDER BY ts DESC, id DESC LIMIT 1',
   android: 'SELECT visitor_id FROM events WHERE android_key = $1 ORDER BY ts DESC, id DESC LIMIT 1',
   candidates: candidatesSql(false),
   wideCandidates: candidatesSql(true),
+  ipCandidates: candidatesSql(false, 'ip'),
   visits: 'SELECT data FROM events WHERE visitor_id = $1 ORDER BY ts DESC, id DESC LIMIT $2',
   update: 'UPDATE events SET linked_id = $2, data = $3 WHERE request_id = $1',
   deleteVisitor: 'DELETE FROM events WHERE visitor_id = $1',
@@ -65,11 +71,14 @@ const eventRow = e => {
   return [e.requestId, e.visitorId, e.timestamp, e.ipPrefix ?? null, ja4Stable(e.ja4 ?? null), e.ipInfo?.asn ?? null, wideKey, heavyKey, column(e.ip), column(e.linkedId), column(e.ipInfo?.country), column(e.deviceKey), column(e.androidKey), JSON.stringify(e)];
 };
 // [query name, arguments], or null when there is no network to look up by.
-const candidateQuery = ({ ipPrefix = null, ja4 = null, asn = null, since, limit = 500, perVisitor = 1, heavyKey = null, wideKey = null }) => {
-  if (ipPrefix == null && ja4 == null && asn == null) return null;
-  const args = [ipPrefix, asn, ja4Stable(ja4), since, perVisitor, limit, heavyKey];
-  return wideKey == null ? ['candidates', args] : ['wideCandidates', [...args, wideKey]];
+const candidateQuery = ({ ip = null, ipPrefix = null, ja4 = null, asn = null, since, limit = 500, perVisitor = 1, heavyKey = null, wideKey = null }) => {
+  const network = ip != null ? column(ip) : ipPrefix;
+  if (network == null && ja4 == null && asn == null) return null;
+  const args = [network, asn, ja4Stable(ja4), since, perVisitor, limit, heavyKey];
+  const query = ip != null ? 'ipCandidates' : wideKey == null ? 'candidates' : 'wideCandidates';
+  return wideKey == null ? [query, args] : [query, [...args, wideKey]];
 };
+const dueRows = rows => rows.map(row => ({ event: JSON.parse(row.data), tries: Number(row.webhook_tries ?? 0) }));
 const toEvent = rows => rows.length ? JSON.parse(rows[0].data) : null;
 const toCandidates = rows => rows.map(row => ({ visitorId: row.visitor_id, signals: JSON.parse(row.data).signals }));
 const toEvents = rows => rows.map(row => JSON.parse(row.data));
@@ -128,7 +137,9 @@ export function openStore(file) {
   const prepare = sql => db.prepare(sql.replace(/\$(\d+)/g, '?$1'));
   const q = Object.fromEntries(Object.entries(SQL).map(([name, sql]) => [name, prepare(sql)]));
   return {
-    saveEvent(e) { q.insert.run(...eventRow(e)); },
+    saveEvent(e, webhookDue = null) { q.insert.run(...eventRow(e), webhookDue); },
+    dueWebhooks(now, lease, limit) { return dueRows(q.dueWebhooks.all(now, lease, limit)); },
+    setWebhook(requestId, due) { q.setWebhook.run(requestId, due); },
     getEvent(requestId) { return toEvent(q.event.all(requestId)); },
     visitorExists(visitorId) { return q.visitor.all(visitorId).length > 0; },
     deviceVisitor(deviceKey) { return q.device.all(deviceKey)[0]?.visitor_id ?? null; },
@@ -157,7 +168,9 @@ export async function openPgStore(url) {
   const on = db => {
     const q = async (sql, values) => (await db.query(sql, values)).rows;
     return {
-      async saveEvent(e) { await q(SQL.insert, eventRow(e)); },
+      async saveEvent(e, webhookDue = null) { await q(SQL.insert, [...eventRow(e), webhookDue]); },
+      async dueWebhooks(now, lease, limit) { return dueRows(await q(SQL.dueWebhooks, [now, lease, limit])); },
+      async setWebhook(requestId, due) { await q(SQL.setWebhook, [requestId, due]); },
       async getEvent(requestId) { return toEvent(await q(SQL.event, [requestId])); },
       async visitorExists(visitorId) { return (await q(SQL.visitor, [visitorId])).length > 0; },
       async deviceVisitor(deviceKey) { return (await q(SQL.device, [deviceKey]))[0]?.visitor_id ?? null; },

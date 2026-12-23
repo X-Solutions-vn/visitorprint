@@ -53,6 +53,10 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
           const q = { ipPrefix, asn, ja4, since, limit, perVisitor, ...key };
           assert.deepEqual(await store.candidates(q), lite.candidates(q), JSON.stringify(q));
         }
+      for (const ip of ['10.0.0.0', '10.0.0.1', null]) {
+        const q = { ip, since: 0 };
+        assert.deepEqual(await store.candidates(q), lite.candidates(q), JSON.stringify(q));
+      }
       for (let v = 0; v < 24; v++) {
         for (const limit of [1, 3, 50]) assert.deepEqual(await store.visits('V' + v, { limit }), lite.visits('V' + v, { limit }));
         assert.equal(await store.visitorExists('V' + v), lite.visitorExists('V' + v));
@@ -104,6 +108,14 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
         assert.equal((await opened[1].velocity({ visitorId: 'A', ip: '1.1.1.1', now: 2, limit: 10 })).ip.earlier, 1);
       } finally { for (const s of opened) await s.close(); }
     } finally { await admin.query(`DROP SCHEMA ${legacy} CASCADE`); }
+  });
+
+  await t.test('two stores lease each webhook to only one process', async () => {
+    const a = await open(), b = await open();
+    const event = { requestId: 'webhook', visitorId: 'W', timestamp: 1, signals: {} };
+    await a.saveEvent(event, 100);
+    const results = await Promise.all([a.dueWebhooks(100, 500, 10), b.dueWebhooks(100, 500, 10)]);
+    assert.equal(results.flat().length, 1);
   });
 
   await t.test('simultaneous first visits handled by two server processes get one visitorId', async () => {

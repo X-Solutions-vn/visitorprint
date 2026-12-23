@@ -10,7 +10,6 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
-import { setTimeout as wait } from 'node:timers/promises';
 import { openStore, openPgStore } from './store.js';
 import { identify, ipPrefix, plainTag } from './identify.js';
 import { ja4 as getJa4 } from './ja4.js';
@@ -104,25 +103,24 @@ function rateLimiter(limit, windowMs = 60000) {
   };
 }
 
-let waitingWebhooks = 0;
-
-export async function sendWebhook({ url, secret }, event, delays = [1000, 5000, 30000]) {
-  const body = JSON.stringify(event);
-  let reason;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const signature = signWebhook(body, secret);
-      const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'fpjs-event-signature': signature }, body, signal: AbortSignal.timeout(10000) });
-      const status = response.status;
-      await response.body?.cancel().catch(() => {});
-      if (response.ok) return;
-      reason = 'HTTP ' + status;
-    } catch (error) { reason = error.cause?.code ?? error.name; }
-    if (attempt >= delays.length || waitingWebhooks >= 1000) break;
-    waitingWebhooks++;
-    try { await wait(delays[attempt], undefined, { ref: false }); } finally { waitingWebhooks--; }
-  }
-  console.error('webhook: event ' + event.requestId + ' not delivered: ' + reason);
+// Wait after each failed attempt; after the last delay's attempt, give up.
+const WEBHOOK_DELAYS = [1000, 5000, 30000, 300000, 3600000];
+// Longer than one 10 s attempt, so another process can take over after a crash.
+const WEBHOOK_LEASE = 60000;
+async function sendWebhook(store, { url, secret }, event, tries, closed) {
+  let reason = null;
+  try {
+    const body = JSON.stringify(event);
+    const signature = signWebhook(body, secret);
+    const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'fpjs-event-signature': signature }, body, signal: AbortSignal.timeout(10000) });
+    const status = response.status;
+    await response.body?.cancel().catch(() => {});
+    if (!response.ok) reason = 'HTTP ' + status;
+  } catch (error) { reason = error.cause?.code ?? error.name; }
+  const due = reason === null || tries >= WEBHOOK_DELAYS.length ? null : Date.now() + WEBHOOK_DELAYS[tries];
+  try { await store.setWebhook(event.requestId, due); }
+  catch (error) { if (!closed()) console.error('webhook: ' + error.message); return; }
+  if (due === null && reason !== null) console.error('webhook: event ' + event.requestId + ' not delivered: ' + reason);
 }
 
 // Static files: brotli or gzip when the browser takes it, compressed once per version of each file and off the main thread
@@ -157,9 +155,9 @@ async function readJson(req, max, json) {
 
 // A JA4 header is read only from fingerproxy or when named (ja4Header): proxies pass on headers a client sends itself
 // (through Cloudflare a client's own x-ja4 and cf-ja4 reached the server), so name only one the edge always overwrites.
-// rateLimit: identify calls per minute per IP (0 = none). highActivity: see identify().
+// rateLimit: high enough for an office behind one address, while one address cannot flood the store. highActivity: see identify().
 // ja4plus: record JA4H and (Linux) JA4T, FoxIO License 1.1 (see src/ja4plus.js); only without a proxy, which sends its own.
-export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 0, highActivity = undefined, ja4plus = false } = {}) {
+export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 600, highActivity = undefined, ja4plus = false } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
   const allow = rateLimit > 0 ? rateLimiter(rateLimit) : null;
   // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
@@ -169,6 +167,18 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
   ja4plus = ja4plus && !hops;
   const syn = ja4plus ? synReader() : null;
   const rawSockets = new Set();
+  let closed = false;
+  let webhookTick = false;
+  const webhookTimer = webhook ? setInterval(async () => {
+    if (webhookTick || closed) return;
+    webhookTick = true;
+    try {
+      const due = await store.dueWebhooks(Date.now(), Date.now() + WEBHOOK_LEASE, 100);
+      await Promise.all(due.map(({ event, tries }) => sendWebhook(store, webhook, event, tries, () => closed)));
+    } catch (error) { if (!closed) console.error('webhook: ' + error.message); }
+    finally { webhookTick = false; }
+  }, 1000).unref() : null;
+  // ponytail: poll once a second through a partial index, 100 at a time. Deliveries are at least once (a crash between receiver answer and setWebhook sends again); receivers drop a repeated requestId.
   // handler: for a Node backend to mount under a path of its own (Express: app.use('/fp', handler)), before any body parser.
   // There the backend's server owns the sockets: no JA4 or JA4T of its own (fingerproxy or ja4Header give JA4).
   const handler = async (req, res) => {
@@ -203,7 +213,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         let result;
         const ja4h = ja4plus ? getJa4h(req) : null;
         const ja4t = req.socket.ja4t ?? null;
-        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ja4h, ja4t, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret, highActivity }); }
+        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ja4h, ja4t, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret, highActivity, webhookDue: webhook ? Date.now() + WEBHOOK_LEASE : null }); }
         catch (error) { if (error instanceof TypeError) { json(400, { error: 'invalid_body' }); return; } throw error; }
         const response = { requestId: result.event.requestId, visitorId: result.event.visitorId, visitorFound: result.event.visitorFound, confidence: result.event.confidence, token: result.visitorToken };
         if (sealKey) response.sealedResult = seal(result.event, sealKey);
@@ -211,10 +221,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         const secure = tls || fingerproxy || (hops > 0 && /(^|,)\s*https\s*$/i.test(String(req.headers['x-forwarded-proto'] ?? '')));
         const headers = { 'set-cookie': cookieName + '=' + encodeURIComponent(result.visitorToken) + '; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax' + (secure ? '; Secure' : '') };
         json(200, response, headers);
-        if (webhook) {
-          // ponytail: retries live in memory and are lost when the process stops; the event itself stays in the store (GET /events/search); a durable queue when that is not enough.
-          sendWebhook(webhook, result.event);
-        }
+        if (webhook) sendWebhook(store, webhook, result.event, 0, () => closed);
         return;
       }
       const api = /^\/(events|visitors)\/(.+)$/.exec(pathname);
@@ -349,6 +356,8 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
       });
     },
     close() {
+      closed = true;
+      if (webhookTimer) clearInterval(webhookTimer);
       for (const socket of rawSockets) socket.destroy();
       server.closeAllConnections();
       const listener = front ?? server;
@@ -374,7 +383,7 @@ async function main() {
   const geo = process.env.GEO_DB || process.env.IP_LISTS ? openGeo(process.env.GEO_DB?.split(',') ?? [], lists) : null;
   const p0f = process.env.P0F_SOCKET ? openP0f(process.env.P0F_SOCKET) : null;
   const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', ja4Header: process.env.JA4_HEADER || undefined, geo, p0f,
-    rateLimit: Number(process.env.RATE_LIMIT ?? 0), highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined, ja4plus: process.env.JA4PLUS === '1' });
+    rateLimit: process.env.RATE_LIMIT ? Number(process.env.RATE_LIMIT) : undefined, highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined, ja4plus: process.env.JA4PLUS === '1' });
   // RETENTION_DAYS: events older than that are deleted at startup and every hour.
   const days = Number(process.env.RETENTION_DAYS ?? 0);
   if (days > 0) {

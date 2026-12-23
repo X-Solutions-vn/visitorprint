@@ -39,7 +39,7 @@ fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0
 | `API_KEY` (required) | value of the `Auth-API-Key` header for the Server API |
 | `TLS_KEY`, `TLS_CERT` | PEM files. With TLS the server reads the ClientHello itself and records JA4; without it, plain HTTP on 8080 |
 | `SEAL_KEY` | base64 32-byte AES key: the browser gets an encrypted `sealedResult` (Fingerprint Pro format) |
-| `WEBHOOK_URL`, `WEBHOOK_SECRET` | POST every event, signed `fpjs-event-signature: v1=<hmac-sha256>`; a delivery that fails (no 2xx within 10 s) is retried after 1, 5 and 30 s, then logged. Retries are kept in memory: a restart loses them, the event stays in the store |
+| `WEBHOOK_URL`, `WEBHOOK_SECRET` | POST every event, signed `fpjs-event-signature: v1=<hmac-sha256>`; a delivery that fails (no 2xx within 10 s) is retried after 1 s, 5 s, 30 s, 5 min and 1 h, then logged. Pending deliveries are kept in the database, so a restart does not lose them; one can arrive twice, so ignore a `requestId` you already have |
 | `TRUST_PROXY=n` | `n` reverse proxies sit in front: the client IP is the `n`-th `X-Forwarded-For` entry from the right (1 behind Cloudflare or a cloudflared tunnel) |
 | `FINGERPROXY=1` | behind fingerproxy: JA4 from `X-JA4-Fingerprint`, HTTP/2 fingerprint from `X-HTTP2-Fingerprint` (implies one proxy) |
 | `JA4_HEADER` | with `TRUST_PROXY`, the header the edge puts the client's JA4 in; name only one the edge always overwrites (see Network signals). Unset: no JA4 header is read |
@@ -49,7 +49,7 @@ fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0
 | `JA4PLUS=1` | record `ja4h` and, on Linux, `ja4t` (FoxIO License 1.1: non-commercial use only, see Network signals). Not behind a proxy |
 | `DATABASE_URL` | `postgres://user:password@host:5432/db`: keep events in Postgres (the table is created on start), so several server processes can share them. Without it, SQLite |
 | `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db` (SQLite, one process), 8443/8080, `0.0.0.0`. SQLite runs in WAL mode: keep the file on a local disk, and back it up with its -wal file or with sqlite3 .backup |
-| `RATE_LIMIT` | identify calls per minute per client IP (an IPv6 /64 counts as one); past it `429` with `retry-after: 60`. Unset or 0: no limit |
+| `RATE_LIMIT` | identify calls per minute per client IP (an IPv6 /64 counts as one); past it `429` with `retry-after: 60`. Default 600; 0: no limit. Behind a proxy set `TRUST_PROXY`, else all visitors count as one address |
 | `HIGH_ACTIVITY` | more events of one visitor in 24 hours than this sets `highActivity` (default 100, at most 10,000: past that the day is not counted; 0 turns it off) |
 | `RETENTION_DAYS` | events older than this are deleted at start and every hour. Unset: kept |
 
@@ -180,7 +180,7 @@ curl -X PUT -H "Auth-API-Key: $API_KEY" -d '{"linkedId":"order-42","tag":{"note"
 curl -X DELETE -H "Auth-API-Key: $API_KEY" https://your-site.example/visitors/<visitorId>
 ```
 
-The event holds `visitorId`, `method` (`stored` | `device` | `fuzzy` | `new`), `confidence.score`, `ip`, `ja4`, `http2`, `headerOrder`, `ja4h` and `ja4t` (with `JA4PLUS=1`),
+The event holds `visitorId`, `method` (`stored` | `device` | `fuzzy` | `new`), `confidence.score`, `verified`, `ip`, `ja4`, `http2`, `headerOrder`, `ja4h` and `ja4t` (with `JA4PLUS=1`),
 `ipInfo` (ASN, country, anonymous-IP flags, `relay`, `blocklist`), `tcp` (p0f's OS guess), `vpn`, `incognito`, `userAgent`, `bot` (BotD verdict recomputed on the server),
 `tampering` (BotD missing, UA header differs from the browser, a browser UA over a TLS client that offers no ALPN, platform
 mismatch, HTTP/2 stack of another browser than the UA claims; an iPhone showing the desktop site and iPadOS Safari send a
@@ -221,8 +221,15 @@ The write and search calls follow Fingerprint's Server API v3:
    Phones and tablets (a mobile User-Agent, or a Mac or
    Linux User-Agent with a touch screen: iPadOS Safari, an Android tablet showing the desktop site) get no ASN or JA4
    candidates: every unit of a model sends the same signals, so strangers with that model on one carrier, or anywhere
-   through the JA4, would merge.
+   through the JA4, would merge. On IPv4 they are compared only with visits from the same address, not the whole /24; on
+   IPv6, the /64 (one subscriber). This stops strangers with one model on an office or carrier /24 merging; the cost is
+   that a phone without its stored ID whose address changed gets a new visitorId.
 3. **New ID** otherwise, confidence = 1 − best score.
+
+`verified` in the event is `false` when the visit was linked to the visitor by similarity only: a fuzzy match, or a stored
+token that came from one (the token is marked, so copying someone's signals once does not become a trusted `stored` visit
+later). It is `true` for a new visitor, a device ID and an unmarked token. Tokens from before this field have no mark and
+count as verified. For anything that needs proof (skipping a login step, a payout) require `verified: true`.
 
 Phones held upright also send `phoneScreen`: viewport width in CSS px times zoom, and the pixel ratio. FingerprintJS leaves the
 screen size out on Safari 17+, and iOS Private tabs report a fake screen (an iPhone 17 Pro as 414×896) but keep the real
@@ -251,7 +258,8 @@ merges 2.2% of first visits. A proxy, not production accuracy: 2016 signals (Fla
 the timezone as a UTC offset, IPs hashed one per address, so a /24 holds only the browsers behind one address (behind a
 carrier-grade NAT it holds far more, which is why the same-network bar stays 0.85 although 0.80 did a little better here), no
 ASN, and the browser family in place of the JA4 (every user of a browser is a candidate), and few phones (38 of the 1,819
-browsers, which match only on their own /24). A browser that keeps its storage keeps its ID; the table is the worst case.
+browsers; phones match only on their own address on IPv4, their /64 on IPv6). A browser that keeps its storage keeps its ID;
+the table is the worst case.
 
 The 0.95 bar costs returning visitors on a new network: on the Edge test fixture a trip abroad (timezone, language and locale
 changed) scores 0.92 and a private window hiding fonts 0.93, so on another network without the stored ID they get a new
@@ -428,7 +436,8 @@ there outside an app, with a made-up Android ID), and `Probe.swift` as an app th
 - No machine-learned matching: weights and thresholds are hand-set, checked on the tests and the offline replay above.
   Accuracy on live traffic is not measured (see the end of Accuracy for how).
 - Devices of one model look alike: phones of the same screen width (an iPhone 16 Pro and an iPhone 17 Pro are both 402 px
-  wide) and iOS version on one /24 merge when they have no stored ID (on other networks they are kept apart, at the cost
+  wide) and iOS version behind one IPv4 address (or IPv6 /64) merge when they have no stored ID (on other networks
+  they are kept apart, at the cost
   that a phone without its stored ID on a new network gets a new visitorId). Safari, Firefox and Brave randomise or reduce
   several signals; FingerprintJS skips canvas and audio on Safari 17+, and Brave's randomised signals are left out, so
   Safari and Brave visitors are told apart by fewer signals (a Safari Private window had every signal equal to the normal
@@ -444,7 +453,8 @@ there outside an app, with a made-up Android ID), and `Probe.swift` as an app th
   server playing two /24s of one ASN, the Redmi in an Incognito tab and the iPhone without its stored ID sent the same
   signals on the other /24 (40 and 37, score 1) and got a new visitorId, where the ASN candidates alone would have merged
   them; the Redmi got its first visitorId back on its own /24 by fuzzy match, and the iPhone's signals scored 0 against the
-  Redmi's on one /24. The end-to-end test does the same with two emulated phones in Edge.
+  Redmi's on one /24. The end-to-end test does the same with two emulated phones in Edge. These measurements were made
+  when phones were still matched on the whole /24.
 - Incognito on Chromium needs `frame.html` on a second registrable domain and cannot be told apart from blocked third-party
   cookies.
 - The free VPN lists catch commercial VPN servers, hosting ranges and Tor exits, not residential proxies or a VPN on a home
@@ -465,9 +475,13 @@ there outside an app, with a made-up Android ID), and `Probe.swift` as an app th
   nothing (there is no list of good bots).
 - The rate limit is in memory with a fixed one-minute window, per server process: behind several processes each allows the
   limit. Visitors behind one NAT share it.
-- Signals come from the browser and can be forged: someone who copies a visitor’s real signals on the same /24 gets its visitorId, so treat `method: fuzzy` as a hint, not as proof of identity, and act on `requestId` once, checking the event’s `timestamp`, in the backend.
+- Signals come from the browser and can be forged: someone who copies a visitor's real signals on the same /24 (for a
+  phone, the same IPv4 address) gets its visitorId. Such a visit has `verified: false`, also later with its token; act only
+  on `verified: true` where identity matters, and act on `requestId` once, checking the event's `timestamp`, in the
+  backend.
 - A database from an older version gets the new columns when it opens, without backfill: its older events are candidates
-  only on their own /24, and count in velocity and search only by visitor and time, until they age out.
+  only on their own /24, and count in velocity and search only by visitor and time, until they age out. Events older than
+  the `ip` column are no candidates for phones on IPv4.
 - JA4H and JA4T are off by default for their licence (see Network signals) and JA4T needs Linux. JA4S is not computed: it
   fingerprints a server's reply, which here is always this server's own.
 - Mouse and keyboard input is only counted (`behavior`), not scored: bot-management vendors (Akamai, DataDome, HUMAN) train

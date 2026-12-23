@@ -123,7 +123,7 @@ test('a returning visitor is found among more newer visitors of its /24 or ASN t
   }
 });
 
-test('phones and tablets match only on their own /24: every unit of one model looks the same', async () => {
+test('phones match only on their own IPv4 address; computers match across the /24', async () => {
   // Visits with every signal equal from one carrier (ASN) and JA4: a first visit, another network, the first /24 again.
   const visits = async (userAgent, maxTouchPoints) => {
     const store = openStore(':memory:');
@@ -132,20 +132,20 @@ test('phones and tablets match only on their own /24: every unit of one model lo
       body.components.touchSupport = { value: { maxTouchPoints, touchEvent: maxTouchPoints > 0, touchStart: maxTouchPoints > 0 } };
       const visit = async ip => (await identify({ store, body: structuredClone(body), ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent, tokenSecret: secret, now })).event;
       const first = await visit('203.0.113.7');
-      return [first, await visit('198.51.100.7'), await visit('203.0.113.9')].map(e => (e.visitorId === first.visitorId ? e.method : 'another id'));
+      return [first, await visit('198.51.100.7'), await visit('203.0.113.9'), await visit('203.0.113.7')].map(e => (e.visitorId === first.visitorId ? e.method : 'another id'));
     } finally { store.close(); }
   };
   const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
   const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1';
   const ANDROID = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36';
-  assert.deepEqual(await visits(IPHONE, 5), ['new', 'another id', 'fuzzy']);
-  assert.deepEqual(await visits(ANDROID, 5), ['new', 'another id', 'fuzzy']);
-  assert.deepEqual(await visits(MAC, 5), ['new', 'another id', 'fuzzy'], 'iPadOS: a Mac User-Agent with a touch screen');
-  assert.deepEqual(await visits(MAC, 0), ['new', 'fuzzy', 'fuzzy'], 'a Mac still matches on other networks');
+  assert.deepEqual(await visits(IPHONE, 5), ['new', 'another id', 'another id', 'fuzzy']);
+  assert.deepEqual(await visits(ANDROID, 5), ['new', 'another id', 'another id', 'fuzzy']);
+  assert.deepEqual(await visits(MAC, 5), ['new', 'another id', 'another id', 'fuzzy'], 'iPadOS: a Mac User-Agent with a touch screen');
+  assert.deepEqual(await visits(MAC, 0), ['new', 'fuzzy', 'fuzzy', 'fuzzy'], 'a Mac still matches on other networks');
   const LINUX = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
   const WINDOWS = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
-  assert.deepEqual(await visits(LINUX, 5), ['new', 'another id', 'fuzzy'], 'an Android tablet showing the desktop site');
-  assert.deepEqual(await visits(WINDOWS, 10), ['new', 'fuzzy', 'fuzzy'], 'a Windows laptop with a touch screen still matches on other networks');
+  assert.deepEqual(await visits(LINUX, 5), ['new', 'another id', 'another id', 'fuzzy'], 'an Android tablet showing the desktop site');
+  assert.deepEqual(await visits(WINDOWS, 10), ['new', 'fuzzy', 'fuzzy', 'fuzzy'], 'a Windows laptop with a touch screen still matches on other networks');
 });
 
 test('simultaneous first visits of one browser get one visitorId, also with a store that answers later', async () => {
@@ -163,6 +163,29 @@ test('simultaneous first visits of one browser get one visitorId, also with a st
   } finally { lite.close(); }
 });
 
+test('fuzzy-token ancestry stays unverified, while ordinary tokens stay verified', async () => {
+  const store = openStore(':memory:');
+  try {
+    const run = options => identify({ store, body: structuredClone(fixture), ip: '203.0.113.7', userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now: now + (options.t ?? 0), ...options });
+    const first = await run({});
+    const fuzzy = await run({ t: 1 });
+    assert.equal(fuzzy.event.method, 'fuzzy');
+    assert.equal(fuzzy.event.verified, false);
+    assert.equal(verifyToken(fuzzy.visitorToken, secret), first.event.visitorId + '.f');
+    const later = await run({ t: 2, ip: '198.51.100.7', cookieToken: fuzzy.visitorToken });
+    assert.deepEqual([later.event.method, later.event.visitorId, later.event.confidence.score, later.event.verified], ['stored', first.event.visitorId, 1, false]);
+    assert.equal(verifyToken(later.visitorToken, secret), first.event.visitorId + '.f');
+    const original = await run({ t: 3, cookieToken: first.visitorToken });
+    assert.equal(original.event.verified, true);
+    assert.equal(verifyToken(original.visitorToken, secret), first.event.visitorId);
+    const cut = later.visitorToken.replace('.f.', '.');
+    assert.equal(verifyToken(cut, secret), null);
+    const ipv6 = await identify({ store, body: structuredClone(fixture), ip: '2001:db8:1:2::1', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7) Mobile', tokenSecret: secret, now: now + 4 });
+    const ipv6Again = await identify({ store, body: structuredClone(fixture), ip: '2001:db8:1:2::9', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7) Mobile', tokenSecret: secret, now: now + 5 });
+    assert.deepEqual([ipv6Again.event.method, ipv6Again.event.verified, ipv6Again.event.visitorId], ['fuzzy', false, ipv6.event.visitorId]);
+  } finally { store.close(); }
+});
+
 test('identify stores, reuses, matches and validates visitors', async () => {
   const store = openStore(':memory:');
   try {
@@ -172,6 +195,7 @@ test('identify stores, reuses, matches and validates visitors', async () => {
     assert.match(first.event.visitorId, /^[0-9a-f]{20}$/);
     assert.match(first.event.requestId, /^1700000000000\.[A-Za-z0-9_-]{8}$/);
     assert.deepEqual(first.event.confidence, { score: 1 });
+    assert.equal(first.event.verified, true);
     assert.deepEqual(store.getEvent(first.event.requestId), first.event);
     const stored = await identify({ store, body: { components: {}, stored: [first.visitorToken] }, ip: '198.51.100.2', tokenSecret: secret, now: now + 1 });
     assert.equal(stored.event.method, 'stored');
@@ -182,6 +206,7 @@ test('identify stores, reuses, matches and validates visitors', async () => {
     const fuzzy = await identify({ store, body, ip: '203.0.113.8', userAgent: 'Mozilla/5.0 Edge', ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', tokenSecret: secret, now: now + 2 });
     assert.equal(fuzzy.event.method, 'fuzzy');
     assert.equal(fuzzy.event.visitorId, first.event.visitorId);
+    assert.equal(fuzzy.event.verified, false);
     assert.ok(fuzzy.event.confidence.score >= 0.85 && fuzzy.event.confidence.score < 1);
     for (const body of [null, [], {}, { components: [] }]) await assert.rejects(identify({ store, body, tokenSecret: secret }), { name: 'TypeError', message: 'invalid body' });
     const minimal = await identify({ store, body: { components: { timezone: { value: 'UTC' } }, tag: { a: 1 } }, tokenSecret: secret, now: now + 3 });

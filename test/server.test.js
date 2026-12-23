@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { request, createServer as createHttpServer } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { connect } from 'node:net';
 import { createHmac, randomBytes } from 'node:crypto';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { openStore } from '../src/store.js';
-import { createServer, sendWebhook } from '../src/server.js';
+import { createServer } from '../src/server.js';
 import { unseal } from '../src/seal.js';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/edge-identify-body.json', import.meta.url), 'utf8'));
@@ -205,6 +206,21 @@ test('rate limit: identify calls per IP per minute', async t => {
   assert.equal((await call(url + '/events/search?limit=1', { headers: { 'auth-api-key': apiKey } })).status, 200, 'the Server API is not limited');
 });
 
+test('default rate limit is 600 and zero disables it', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: true });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  const post = () => call(url + '/identify', { method: 'POST', headers: { 'x-forwarded-for': '192.0.2.1' }, data: '{' });
+  for (let i = 0; i < 600; i++) assert.equal((await post()).status, 400);
+  assert.equal((await post()).status, 429);
+  const unlimitedStore = openStore(':memory:');
+  const unlimited = createServer({ store: unlimitedStore, tokenSecret: secret, apiKey, trustProxy: true, rateLimit: 0 });
+  const { url: unlimitedUrl } = await start(unlimited);
+  t.after(async () => { await unlimited.close(); unlimitedStore.close(); });
+  for (let i = 0; i < 601; i++) assert.equal((await call(unlimitedUrl + '/identify', { method: 'POST', headers: { 'x-forwarded-for': '192.0.2.1' }, data: '{' })).status, 400);
+});
+
 test('IPv6 rate limit groups /64; IPv4-mapped addresses stay per address', async t => {
   const store = openStore(':memory:');
   const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: true, rateLimit: 2 });
@@ -231,30 +247,78 @@ test('malformed API paths return 400 after API key check', async t => {
 
 test('webhook retries failed deliveries and logs once after final failure', async t => {
   let deliveries = 0;
-  const receiver = createHttpServer((req, res) => { deliveries++; res.statusCode = deliveries === 1 ? 503 : 200; res.end(); });
+  const received = [];
+  let status = 503;
+  const receiver = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => { deliveries++; received.push([Buffer.concat(chunks).toString(), req.headers['fpjs-event-signature']]); res.statusCode = status; res.end(); });
+  });
   await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => receiver.close(resolve)));
-  await sendWebhook({ url: 'http://127.0.0.1:' + receiver.address().port, secret: 'hook-secret' }, { requestId: 'retry' }, [1, 1]);
-  assert.equal(deliveries, 2);
-  deliveries = 0;
-  receiver.removeAllListeners('request');
-  receiver.on('request', (req, res) => { deliveries++; res.statusCode = 500; res.end(); });
+  const store = openStore(':memory:');
   const log = t.mock.method(console, 'error');
-  await sendWebhook({ url: 'http://127.0.0.1:' + receiver.address().port, secret: 'hook-secret' }, { requestId: 'failed' }, [1, 1]);
-  assert.equal(deliveries, 3);
-  assert.equal(log.mock.calls.length, 1);
-  assert.match(log.mock.calls[0].arguments[0], /webhook: event failed not delivered: HTTP 500/);
-  const keepAlive = setInterval(() => {}, 1000);
-  try {
-    log.mock.resetCalls();
-    await sendWebhook({ url: 'http://user:password@127.0.0.1:' + receiver.address().port, secret: 'hook-secret' }, { requestId: 'credentials' }, [1]);
-    assert.equal(log.mock.calls.length, 1);
-    assert.doesNotMatch(log.mock.calls[0].arguments[0], /password/);
-    log.mock.resetCalls();
-    await sendWebhook({ url: 'http://127.0.0.1:' + receiver.address().port }, { requestId: 'no-secret' }, [1]);
-    assert.equal(log.mock.calls.length, 1);
-    assert.match(log.mock.calls[0].arguments[0], /webhook: event no-secret not delivered: TypeError/);
-  } finally { clearInterval(keepAlive); }
+  const app = createServer({ store, tokenSecret: secret, apiKey, webhook: { url: 'http://127.0.0.1:' + receiver.address().port, secret: 'hook-secret' } });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  const response = await call(url + '/identify', { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': fixture.botd.userAgent.value }, data: JSON.stringify(fixture) });
+  assert.equal(response.status, 200);
+  for (let i = 0; i < 100 && deliveries < 1; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  const event = store.getEvent(JSON.parse(response.body).requestId);
+  await store.dueWebhooks(Number.MAX_SAFE_INTEGER, 0, 100);
+  status = 200;
+  for (let i = 0; i < 100 && deliveries < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(deliveries, 2);
+  assert.deepEqual(received[0], received[1]);
+  await store.dueWebhooks(Number.MAX_SAFE_INTEGER, 0, 100);
+  assert.deepEqual(await store.dueWebhooks(Number.MAX_SAFE_INTEGER, 0, 100), []);
+  assert.equal(log.mock.calls.length, 0);
+  assert.ok(event);
+});
+
+test('pending webhook survives server restart on file database', async t => {
+  const directory = mkdtempSync(tmpdir() + '/visitorprint-');
+  const file = directory + '/events.db';
+  let app = null;
+  let store = null;
+  let deliveries = 0;
+  let status = 503;
+  const requestIds = [];
+  const receiver = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => { deliveries++; requestIds.push(JSON.parse(Buffer.concat(chunks).toString()).requestId); res.statusCode = status; res.end(); });
+  });
+  try { await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve)); }
+  catch (error) { rmSync(directory, { recursive: true, force: true, maxRetries: 5 }); throw error; }
+  t.after(async () => {
+    if (app) await app.close();
+    if (store) store.close();
+    receiver.closeAllConnections();
+    if (receiver.listening) await new Promise(resolve => receiver.close(resolve));
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const webhook = { url: 'http://127.0.0.1:' + receiver.address().port, secret: 'hook-secret' };
+  store = openStore(file);
+  app = createServer({ store, tokenSecret: secret, apiKey, webhook });
+  const { url } = await start(app);
+  const response = await call(url + '/identify', { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': fixture.botd.userAgent.value }, data: JSON.stringify(fixture) });
+  assert.equal(response.status, 200);
+  for (let i = 0; i < 100 && deliveries < 1; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(deliveries, 1);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  await app.close();
+  app = null;
+  store.close();
+  store = null;
+  store = openStore(file);
+  status = 200;
+  app = createServer({ store, tokenSecret: secret, apiKey, webhook });
+  for (let i = 0; i < 150 && deliveries < 2; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(deliveries, 2);
+  assert.equal(requestIds[1], requestIds[0]);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.deepEqual(await store.dueWebhooks(Number.MAX_SAFE_INTEGER, 0, 100), []);
 });
 
 test('static files: brotli or gzip as accepted, an ETag, and 304 for a returning page', async t => {

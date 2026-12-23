@@ -5,6 +5,8 @@ export interface Event {
   visitorFound: boolean;
   method: 'stored' | 'device' | 'fuzzy' | 'new';
   confidence: { score: number };
+  /** false: linked to the visitor by similarity only, now or when its token was given (README, How a visitor is identified). */
+  verified?: boolean;
   timestamp: number;
   linkedId: string | null;
   tag: Record<string, unknown> | null;

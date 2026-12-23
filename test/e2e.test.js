@@ -170,11 +170,11 @@ test('two phones of one model on two networks of one carrier get two visitorIds;
     } finally { await ctx.close(); }
   };
   try {
-    const a = await seen('203.0.113.7', true), b = await seen('198.51.100.7', true), aAgain = await seen('203.0.113.9', true);
+    const a = await seen('203.0.113.7', true), b = await seen('198.51.100.7', true), aAgain = await seen('203.0.113.7', true);
     assert.equal(a.ev.ja4, b.ev.ja4);
     assert.equal(b.ev.method, 'new', 'another unit of the model on another network of the carrier');
     assert.notEqual(b.visitorId, a.visitorId);
-    assert.equal(aAgain.ev.method, 'fuzzy', 'the first phone without its stored ID, back on its own /24');
+    assert.equal(aAgain.ev.method, 'fuzzy', 'back on its own address');
     assert.equal(aAgain.visitorId, a.visitorId);
     const pc = await seen('10.1.1.7', false), pcAgain = await seen('10.2.2.7', false);
     assert.equal(pcAgain.ev.method, 'fuzzy', 'a desktop browser without its stored ID on another network of the carrier');
