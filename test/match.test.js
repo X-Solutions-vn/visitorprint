@@ -9,6 +9,10 @@ const base = signalsFrom({ components: fixture.components, ja4, userAgent });
 test('signalsFrom hashes components and ignores durations', () => {
   assert.deepEqual(Object.keys(signalsFrom({ components: { canvas: null, audio: 'str', webGlBasics: { value: null }, webGlExtensions: { error: 'e' }, fonts: { value: 0 } } })), ['webGlBasics', 'fonts']);
   assert.deepEqual(signalsFrom({ components: null, ja4: null, userAgent: '' }), {});
+  const hashed = structuredClone(fixture.components);
+  for (const name of ['canvas', 'webGlExtensions']) { hashed[name] = { hash: base[name] }; }
+  assert.deepEqual(signalsFrom({ components: hashed, ja4, userAgent }), base);
+  assert.equal('canvas' in signalsFrom({ components: { canvas: { hash: 'invalid' }, audio: { hash: base.canvas } } }), false);
   assert.equal(Object.keys(base).length, 39);
   assert.deepEqual(signalsFrom({ components: { ja4: { value: 1 }, constructor: { value: 1 } } }), {});
   assert.equal('phoneScreen' in signalsFrom({ components: { phoneScreen: { value: '402' } } }), true);
@@ -43,6 +47,16 @@ test('bestMatch threshold, overlap and tie order', () => {
   assert.equal(bestMatch({canvas:'x',foo:'y',bar:'q'},[{visitorId:'e',signals:{canvas:'x',foo:'y',bar:'z'}}],11/12).visitorId,'e');
   assert.deepEqual(bestMatch(s,[{visitorId:'z',signals:{canvas:'no'}}]),{visitorId:null,score:0});
 });
+test('bestMatch reads perfect candidate signals once and skips later candidates', () => {
+  let firstReads = 0, secondReads = 0;
+  const candidates = [
+    { visitorId: 'first', get signals() { firstReads++; return { canvas: 'x' }; } },
+    { visitorId: 'second', get signals() { secondReads++; return { canvas: 'x' }; } },
+  ];
+  assert.deepEqual(bestMatch({ canvas: 'x' }, candidates), { visitorId: 'first', score: 1 });
+  assert.deepEqual([firstReads, secondReads], [1, 0]);
+});
+
 test('Brave: the signals it randomises per session are left out, and it is told apart from Chrome', () => {
   const brave = (seed, brands = ['Brave']) => {
     const c = structuredClone(fixture.components);

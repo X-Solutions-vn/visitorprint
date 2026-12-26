@@ -192,6 +192,28 @@ test('Server API: update an event, search events, delete a visitor', async t => 
   assert.equal((await api('/events/' + a.requestId, 'POST')).status, 404);
 });
 
+test('default retention purges old events; zero keeps them', async t => {
+  const store = openStore(':memory:');
+  const now = Date.now();
+  store.saveEvent({ requestId: 'old91', visitorId: 'old-visitor', timestamp: now - 91 * 86400000 });
+  store.saveEvent({ requestId: 'old89', visitorId: 'kept-visitor', timestamp: now - 89 * 86400000 });
+  const app = createServer({ store, tokenSecret: secret, apiKey });
+  for (let i = 0; i < 50 && store.getEvent('old91'); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(store.getEvent('old91'), null);
+  assert.ok(store.getEvent('old89'));
+  assert.ok(store.visitor('kept-visitor'));
+  await app.close();
+  store.close();
+
+  const keep = openStore(':memory:');
+  keep.saveEvent({ requestId: 'old', visitorId: 'old', timestamp: now - 900 * 86400000 });
+  const keepApp = createServer({ store: keep, tokenSecret: secret, apiKey, retentionDays: 0 });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(keep.getEvent('old'));
+  await keepApp.close();
+  keep.close();
+});
+
 test('rate limit: identify calls per IP per minute', async t => {
   const store = openStore(':memory:');
   const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: 1, rateLimit: 2 });

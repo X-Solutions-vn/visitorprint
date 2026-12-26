@@ -40,7 +40,13 @@ async function visit(ctx, path = '/', p = null) {
 
 test('same browser profile keeps its visitorId; event has real Edge JA4', async () => {
   const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  let identifyBody;
+  ctx.on('request', request => { if (request.url().endsWith('/identify')) identifyBody = request.postData(); });
   const a = await visit(ctx), b = await visit(ctx);
+  const sent = JSON.parse(identifyBody);
+  assert.match(sent.components.canvas.hash, /^[0-9a-f]{12}$/);
+  assert.equal('value' in sent.components.canvas, false);
+  assert.ok(Buffer.byteLength(identifyBody) < 12000);
   assert.match(a.visitorId, /^[0-9a-f]{20}$/);
   assert.equal(a.shown, a.visitorId);
   assert.equal(a.visitorFound, false);

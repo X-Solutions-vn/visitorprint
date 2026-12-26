@@ -35,7 +35,9 @@ fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0
 
 | Variable | Meaning |
 | --- | --- |
-| `TOKEN_SECRET` (required) | HMAC key for the visitor token stored in the browser |
+| `TOKEN_SECRET` (required) | HMAC key for the visitor token stored in the browser and for device IDs; to change it see `TOKEN_SECRET_OLD` |
+| `TOKEN_SECRET_OLD` | previous secret while rotating `TOKEN_SECRET`: tokens and device IDs made with it are accepted and move to the new one on the next visit; remove it once visitors had time to return (a year at most, the life of the cookie). If the old secret leaked, do not set it: whoever has it could make valid tokens |
+| `FULL_URL=1` | keep the query and fragment of page URLs in events; by default they are cut because they can hold reset tokens or e-mail addresses |
 | `API_KEY` (required) | value of the `Auth-API-Key` header for the Server API |
 | `TLS_KEY`, `TLS_CERT` | PEM files. With TLS the server reads the ClientHello itself and records JA4; without it, plain HTTP on 8080 |
 | `SEAL_KEY` | base64 32-byte AES key: the browser gets an encrypted `sealedResult` (Fingerprint Pro format) |
@@ -51,9 +53,21 @@ fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0
 | `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db` (SQLite, one process), 8443/8080, `0.0.0.0`. SQLite runs in WAL mode: keep the file on a local disk, and back it up with its -wal file or with sqlite3 .backup |
 | `RATE_LIMIT` | identify calls per minute per client IP (an IPv6 /64 counts as one); past it `429` with `retry-after: 60`. Default 600; 0: no limit. Behind a proxy set `TRUST_PROXY`, else all visitors count as one address |
 | `HIGH_ACTIVITY` | more events of one visitor in 24 hours than this sets `highActivity` (default 100, at most 10,000: past that the day is not counted; 0 turns it off) |
-| `RETENTION_DAYS` | events older than this are deleted at start and every hour. Unset: kept |
+| `RETENTION_DAYS` | events older than this are deleted at start and every hour by `createServer` (option `retentionDays`), also when only its handler is mounted. Default 90; 0 keeps all events |
+
+Until now, events were kept without this variable: upgrading deletes events older than 90 days at the first start unless `RETENTION_DAYS` is set. A visitor ID, its first and last visit, and HMACs of its device IDs are kept for a year after its last visit (longer if `RETENTION_DAYS` is), so a returning browser or app keeps its `visitorId`.
+
+A SQLite file from an older version keeps its 4 KB pages (one Edge visit event measured 4,370 bytes per event against 3,013 with 8 KB) and still holds data deleted before the upgrade. To convert it once, stop the server, back up the file and run:
+
+```sh
+sqlite3 visitorprint.db "PRAGMA journal_mode=DELETE; PRAGMA page_size=8192; VACUUM;"
+```
+
+Conversion needs free disk space of up to twice the file size. The file never shrinks by itself; freed space is used again. New SQLite files use 8 KB pages; deleted data is overwritten (`secure_delete`) and removed from the -wal file.
 
 ## Use
+
+Safari deletes localStorage and IndexedDB after 7 days without interaction with the site, and caps cookies at 7 days when the server is reached through a CNAME to another party or an IP address of another party ([WebKit tracking prevention](https://webkit.org/tracking-prevention/)): serve visitorprint from the site’s own origin or proxy path, not such a subdomain.
 
 In the page, served from the same origin as the server (directly, or through a reverse-proxy path such as `/fp`; there is no CORS,
 and a first-party origin keeps the cookie from being blocked as third-party):
@@ -78,6 +92,8 @@ Optional `load({ frame: 'https://<another domain>/frame.html' })` turns on incog
 
 The scripts go out with brotli or gzip and an ETag. Measured in Edge 159: a first visit downloads 41 KB (168 KB uncompressed,
 as before), a reload 0.6 KB (the page; the three scripts answer 304 Not Modified).
+
+The agent sends the canvas and the WebGL extension list as hashes (the server only ever compared their hashes), so the identify request of Edge 159 is 6 KB instead of 38 KB. Without `crypto.subtle` (a page over plain HTTP) it sends them whole; the server takes both.
 
 Send only `requestId` (or `sealedResult`) to your backend and look the result up there. Never trust a `visitorId` sent by the browser.
 The backend calls carry the names of Fingerprint's Node Server API SDK v6 (`@fingerprintjs/fingerprintjs-pro-server-api`), which
@@ -144,7 +160,7 @@ first unlock: `identify` then throws `VisitorPrint.Locked` rather than make a ne
   visitor. On Google Play, choose "Use the same key as another app in this developer account" when setting up its app
   signing. Visitors are found, never merged: two apps that each got a visitorId before this lookup (or before the server
   stored the Android ID, an older version) keep both.
-- The server stores an HMAC of each ID with `TOKEN_SECRET` (event fields `deviceKey` and `androidKey`), never the ID itself.
+- The server stores an HMAC of each ID with `TOKEN_SECRET` (event fields `deviceKey` and `androidKey`), never the ID itself; both are kept in a table of their own.
 - An app is never fuzzy-matched: every unit of a model sends the same signals, and a device ID not seen before is another
   device. BotD runs only in browsers, so a call with `device` is not counted as tampering for lacking it (a script posting
   its own JSON can claim to be an app, as it can forge BotD's data).
@@ -180,7 +196,7 @@ curl -X PUT -H "Auth-API-Key: $API_KEY" -d '{"linkedId":"order-42","tag":{"note"
 curl -X DELETE -H "Auth-API-Key: $API_KEY" https://your-site.example/visitors/<visitorId>
 ```
 
-The event holds `visitorId`, `method` (`stored` | `device` | `fuzzy` | `new`), `confidence.score`, `verified`, `ip`, `ja4`, `http2`, `headerOrder`, `ja4h` and `ja4t` (with `JA4PLUS=1`),
+The event holds `firstSeenAt` and `lastSeenAt` (Unix ms of the visitor’s first and latest visit before this one; null for a new visitor), `url` (without query and fragment; see `FULL_URL`), `visitorId`, `method` (`stored` | `device` | `fuzzy` | `new`), `confidence.score`, `verified`, `ip`, `ja4`, `http2`, `headerOrder`, `ja4h` and `ja4t` (with `JA4PLUS=1`),
 `ipInfo` (ASN, country, anonymous-IP flags, `relay`, `blocklist`), `tcp` (p0f's OS guess), `vpn`, `incognito`, `userAgent`, `bot` (BotD verdict recomputed on the server),
 `tampering` (BotD missing, UA header differs from the browser, a browser UA over a TLS client that offers no ALPN, platform
 mismatch, HTTP/2 stack of another browser than the UA claims; an iPhone showing the desktop site and iPadOS Safari send a
@@ -199,8 +215,7 @@ The write and search calls follow Fingerprint's Server API v3:
 - `PUT /events/<requestId>` with any of `linkedId` (up to 256 characters), `tag` (an object, up to 16 KB) and `suspect`
   (a boolean, for the `suspect` filter) changes an event up to 10 days old: `200 {}`; another key or type `400`; an unknown
   or older event `404`.
-- `DELETE /visitors/<visitorId>` deletes every event of the visitor (`200 {}`, `404` when there is none). The token the
-  browser keeps then names no visitor, so its next visit gets a new visitorId.
+- `DELETE /visitors/<visitorId>` deletes the visitor with its events and device IDs (`200 {}` also when its events were already purged, `404` when there is none). The token then names no visitor.
 
 ## How a visitor is identified
 
@@ -214,10 +229,7 @@ The write and search calls follow Fingerprint's Server API v3:
    memory. A candidate from the same /24 needs a
    score ≥ 0.85; one that shares only the ASN or the JA4 needs ≥ 0.95, because thousands of browsers share those (see
    Accuracy), so those are looked up, through an index, among visits with the visitor's browser and canvas only (when both
-   visits have a canvas, 0.95 needs both). On every network the visitors sharing all heavy signals (browser, canvas, WebGL, audio, fonts,
-   font preferences, JA4) are compared first, so a busy network does not push a returning visitor out of the 500 candidate
-   visits: with 100,000 other visitors of one ASN in the window, one coming back on another /24 was matched in under 1 ms
-   (before, it got a new visitorId and the lookup took 1.4 s). The best score that passes its bar reuses the old ID.
+   visits have a canvas, 0.95 needs both). On every network the newest 1,000 visits sharing all heavy signals (browser, canvas, WebGL, audio, fonts, font preferences, JA4) are read first, then the newest 1,000 of the network; the best 500 are compared. A busy network therefore neither pushes a returning visitor out nor slows the lookup (see Performance). A returning visitor whose heavy signals changed is found only among those newest 1,000 visits of its network. The best score that passes its bar reuses the old ID.
    Phones and tablets (a mobile User-Agent, or a Mac or
    Linux User-Agent with a touch screen: iPadOS Safari, an Android tablet showing the desktop site) get no ASN or JA4
    candidates: every unit of a model sends the same signals, so strangers with that model on one carrier, or anywhere
@@ -380,15 +392,54 @@ Playwright on Edge and WebKit, which listen to the console (Playwright's Firefox
 Brave 1.101 (165 of 256 pixels) and Firefox with `resistFingerprinting` (all of them), unchanged in Edge, Firefox and WebKit,
 private windows included. Every checked API was native in Edge, Brave, Firefox and WebKit; the end-to-end test's spoofing
 script was caught on all five APIs it replaces, and so were the same overrides wrapped in a `Proxy`, one set on `navigator`
-itself, and a stealth-plugin getter behind a patched `Function.prototype.toString`. Velocity is counted in the database
-through the visitor, IP and linkedId indexes, at most 10,000 earlier events per key (past that the 24-hour count is left
+itself, and a stealth-plugin getter behind a patched `Function.prototype.toString`. Velocity is counted through the visitor, IP and linkedId indexes, over at most 10,000 earlier events per key (past that the 24-hour count is left
 out; Fingerprint leaves it out past 20,000).
+
+## Performance
+
+A visit with the token of a known visitor needs no lookup and waits for no other visit; other visits from one /24 (IPv6 /64) are identified one at a time. Lookups read a bounded number of rows from covering indexes. A returning visitor without a token whose signals equal one of the 20 newest visits with the same heavy signals on its network is found by that small lookup alone. The signals of the last 5,000 compared events stay in memory per process. A visit whose IP address, ASN, JA4 and signals equal those of the visitor's last indexed visit, at most a day earlier, is saved in full but not added to the indexes for matching: the earlier visit already stands for it. On SQLite, visits arriving together share one commit and are answered after it. On Postgres, visits with a token arriving together share statements, up to 64 in one. Expired events are deleted 50 at a time so that a purge does not hold up visits.
+
+Measured on one PC (Node 26), before and after the changes that brought this, both in the same session, because the speed of the PC changed by up to a half between sessions. Ranges are the lowest and highest of the rounds.
+
+One `identify` call among 250,000 events (last row: 300,000), median (highest 99th percentile) in ms, SQLite; median only on Postgres:
+
+| Visit | SQLite before | SQLite after | Postgres before | Postgres after |
+| --- | --- | --- | --- | --- |
+| New PC on a /24 with 100,000 events | 560 (770) | 4.2 (12) | 305-313 | 7.5-7.8 |
+| New phone on a carrier address with 50,000 events | 250 (450) | 4.2 (12) | 167-169 | 7.5-7.7 |
+| Known machine model on a new network, no token | 280 (510) | 3.0 (4.9) | 509-524 | 7.1-7.2 |
+| Returning visitor with its token | 3.0-3.2 (8.7) | 1.9-3.5 (11) | 5.3-5.6 | 4.5-4.6 |
+
+Visits per second over HTTP from 256 connections among 300,000 events, and, last row, 64 calls of `identify` at a time without HTTP, always one server process, three rounds:
+
+| Visits | SQLite before | SQLite after | Postgres before | Postgres after |
+| --- | --- | --- | --- | --- |
+| Returning with the token | 350-400 | 2,760-3,010 | 1,190-1,510 | 9,260-9,480 |
+| Returning without the token | 340-360 | 2,710-2,760 | 1,140-1,230 | 1,250-1,320 |
+| New | 330-340 | 1,430-1,530 | 990-1,080 | 1,160-1,220 |
+| Same machine, new browser profile | 320-360 | 2,320-2,420 | 1,240-1,380 | 1,230-1,340 |
+| With the token, all from one /24 | not measured | not measured | 206-214 | 4,470-4,480 |
+
+The large gains are in crowded networks: 22 to 130 times for one call. Elsewhere one process answers 4.2 to 8.6 times as many visits on SQLite. Before, each visit was its own commit there, so that number depends on the disk: in other sessions the old code reached 600 to 770, which makes it 2.4 to 5 times. On Postgres it is 6 to 8 times as many visits with a token; the others gain at most a quarter, and those of the same machine nothing. The HTTP rows also include the smaller request body. A Node server that only parses the request and answers reached about 15,000 per second with the old 38 KB body and 35,000 with the 6 KB one on this PC, so that is the limit of one process.
+
+Under this load SQLite stops for 0.2 to 0.7 s at some commits (1.8 s once, at the start), when it copies the -wal file into the database; every visit waits meanwhile. Checkpoints in a second thread did not remove it.
+
+Several processes need Postgres; SQLite is for one. This PC also ran Postgres and the clients:
+
+| Visits, four processes on Postgres | before | after |
+| --- | --- | --- |
+| Returning with the token | 3,150-3,340 | 5,240-5,970 |
+| Returning without the token | 2,860-2,950 | 3,030-3,130 |
+| New | 1,520-1,570 | 1,370-1,550 |
+| Same machine, new browser profile | 1,540-1,560 | 1,480-1,600 |
+
+After loading many events into Postgres at once (a restored backup, an import), run `ANALYZE events`: until Postgres has statistics of the table, looking up a known machine model on a new network took 410 ms instead of 7. Postgres collects them by itself some time later.
 
 ## Tests
 
 `npm test` runs unit and server tests (the network tests use the test databases published in
 [maxmind/MaxMind-DB](https://github.com/maxmind/MaxMind-DB), Apache-2.0 or MIT, copied to `test/fixtures`, and a fake p0f).
-With `GEO_DB=asn.mmdb,country.mmdb` it also checks real databases (passes with DB-IP Lite 2026-12). They also cover the
+With `GEO_DB=asn.mmdb,country.mmdb` it also checks real databases (passes with DB-IP Lite 2026-12). They also cover retention (returning after purge, changing the secret, deleted data gone from SQLite files), the
 Server API search, update and delete with Fingerprint's error messages, the rate limit, compressed scripts and their 304s, velocity over its three windows and
 the 10,000-event cap, the suspect score, a table from an older version gaining the new columns, and apps: a reinstalled app
 found by its device ID, a second app signed with the same key found by the Android ID and one signed with another key kept
@@ -415,8 +466,7 @@ for 200 events and 1,280 candidate queries, four processes starting together cre
 45 of 60 such starts failed), three opening a table from an older version add its new columns once, two
 servers on one database recognise each other's visitor, and simultaneous first visits handled by two processes get one
 visitorId. Measured with two real server processes on one database, 40 pairs of simultaneous first visits from one /24, one
-to each process: 40 pairs got two visitorIds before the per-prefix lock, none with it. The lock costs little: 300 visits
-from one /24 at once took 1.2 s (0.9 s before), from 300 /24s 0.2 s either way.
+to each process: 40 pairs got two visitorIds before the per-prefix lock, none with it. Visits with the token of a known visitor do not take the lock.
 `test/bench.test.js` checks the benchmark's dump parser and replay on made-up rows. The benchmark itself needs the data:
 download `extension1.txt.tar.gz` and `extension2.txt.tar.gz` from the FP-Stalker repository (AGPL-3.0; the data is not copied
 here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.85] [--wide 0.95]`
@@ -479,9 +529,7 @@ there outside an app, with a made-up Android ID), and `Probe.swift` as an app th
   phone, the same IPv4 address) gets its visitorId. Such a visit has `verified: false`, also later with its token; act only
   on `verified: true` where identity matters, and act on `requestId` once, checking the event's `timestamp`, in the
   backend.
-- A database from an older version gets the new columns when it opens, without backfill: its older events are candidates
-  only on their own /24, and count in velocity and search only by visitor and time, until they age out. Events older than
-  the `ip` column are no candidates for phones on IPv4.
+- A database from an older version fills visitors and devices from its events when it first opens. The first start also builds the new indexes: 7 s for a SQLite file of 300,000 events, during which the server does not answer. On Postgres it holds up writes to the table until it is done, so upgrade in a quiet hour. Its older events lack the new lookup columns, so they are candidates only on their own /24, and count in velocity and search only by visitor and time, until they age out. Events older than the `ip` column are no candidates for phones on IPv4.
 - JA4H and JA4T are off by default for their licence (see Network signals) and JA4T needs Linux. JA4S is not computed: it
   fingerprints a server's reply, which here is always this server's own.
 - Mouse and keyboard input is only counted (`behavior`), not scored: bot-management vendors (Akamai, DataDome, HUMAN) train
@@ -489,10 +537,16 @@ there outside an app, with a made-up Android ID), and `Probe.swift` as an app th
   CDP) sends trusted input and is counted as a person (checked with Playwright on Edge 159); only a page script's own
   events count as `synthetic`. A page that calls `get()` straight after `load()` gets zeros.
 - Browser releases change signals: rerun the end-to-end tests and watch the share of `new` visitors after each one.
-- Requests from one /24 are identified one at a time (on Postgres across all server processes), so that two first visits
-  of a browser arriving together (two tabs) get one visitorId. Visitors behind one carrier-grade NAT therefore queue.
+- Visits without the token of a known visitor are identified one at a time per /24 (on Postgres across all server processes), so that two first visits of a browser arriving together (two tabs) get one visitorId. New visitors behind one carrier-grade NAT therefore queue; those who come back with their token do not.
 
 ## Legal
 
 Fingerprinting is personal-data processing under GDPR and Vietnamese personal-data protection law: state the purpose (fraud prevention),
 get consent where required, set a retention period (`RETENTION_DAYS`) and let users ask for deletion (`DELETE /visitors/<visitorId>`).
+
+- Vietnam’s Law 91/2025/QH15 on personal data protection is in force since 1 January 2026 ([law text](https://static3.luatvietnam.vn/uploaded/vietlawfile/2025/7/91_2025_qh15_incom_110725173542.pdf)).
+- Hashes and HMACs here remain personal data: they single out a browser, and Article 12 says encrypted personal data stays personal data.
+- Article 19 allows necessary processing to protect legitimate interests against infringement, but the operator must prove that case. Ask a lawyer whether this fraud prevention qualifies.
+- Article 14 requires deletion that prevents restoration. SQLite files are covered above; on Postgres, deleted rows stay in files until `VACUUM` reuses the space. Database backups and webhook receivers keep their own copies; delete there too.
+
+Not legal advice.

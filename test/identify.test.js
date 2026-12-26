@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { openStore } from '../src/store.js';
 import { signalsFrom } from '../src/match.js';
 import { MIN_SIGNALS, ipPrefix, signToken, verifyToken, detectBot, checkTampering, identify, VELOCITY_LIMIT, deviceKey } from '../src/identify.js';
@@ -81,6 +84,32 @@ test('fuzzy match compares the last 3 visits of a candidate, not only the latest
     assert.equal(privateWindow.method, 'fuzzy');
     assert.equal(privateWindow.visitorId, first.visitorId);
   } finally { store.close(); }
+});
+
+test('heavy-key first lookup finds returning visitors within 20 rows and falls back for changed signals', async () => {
+  const base = openStore(':memory:');
+  let calls = 0, maxRows = 0;
+  const store = { ...base, candidates(options) { calls++; const rows = base.candidates(options); maxRows = Math.max(maxRows, rows.length); return rows; } };
+  try {
+    const visit = async (body, t) => identify({ store, body, ip: '203.0.113.7', userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now: now + t });
+    const first = await visit(structuredClone(fixture), 0);
+    for (let i = 0; i < 40; i++) {
+      const body = structuredClone(fixture);
+      body.components.fonts.value = ['font-' + i];
+      base.saveEvent({ requestId: 'other-' + i, visitorId: 'other-' + i, timestamp: now + i + 1, ipPrefix: '203.0.113', signals: signalsFrom({ components: body.components, userAgent: 'Mozilla/5.0 Edge' }) });
+    }
+    calls = 0; maxRows = 0;
+    const returning = await visit(structuredClone(fixture), 50);
+    assert.equal(returning.event.visitorId, first.event.visitorId);
+    assert.equal(calls, 1);
+    assert.ok(maxRows <= 20);
+    const changed = structuredClone(fixture);
+    changed.components.timezone.value = 'Europe/Paris';
+    changed.components.languages.value = [['fr-FR']];
+    const fallback = await visit(changed, 51);
+    assert.equal(fallback.event.visitorId, first.event.visitorId);
+    assert.ok(calls > 1, 'changed signals use full lookup');
+  } finally { base.close(); }
 });
 
 test('a candidate from the same /24 needs 0.85, one sharing only the ASN or JA4 needs 0.95', async () => {
@@ -186,6 +215,39 @@ test('fuzzy-token ancestry stays unverified, while ordinary tokens stay verified
   } finally { store.close(); }
 });
 
+test('known stored visitor skips a waiting identify lock', async () => {
+  const base = openStore(':memory:');
+  const first = await identify({ store: base, body: { components: {} }, tokenSecret: secret, now });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let locked = 0, reads = 0;
+  const store = {
+    ...base,
+    visitor(id) { reads++; return base.visitor(id); },
+    locked(key, fn) { locked++; return gate.then(() => fn(store)); },
+  };
+  try {
+    const waiting = identify({ store, body: { components: {} }, tokenSecret: secret, now: now + 1 });
+    const known = await identify({ store, body: { components: {}, stored: [first.visitorToken] }, tokenSecret: secret, now: now + 2 });
+    assert.equal(known.event.method, 'stored');
+    assert.equal(reads, 1);
+    assert.equal(locked, 1);
+    release();
+    await waiting;
+  } finally { release(); base.close(); }
+});
+
+test('identify resolves after its event is committed', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'visitorprint-identify-'));
+  const file = path.join(dir, 'events.sqlite');
+  const store = openStore(file);
+  const reader = new DatabaseSync(file);
+  try {
+    const result = await identify({ store, body: structuredClone(fixture), ip: '203.0.113.7', tokenSecret: secret, now });
+    assert.deepEqual(JSON.parse(reader.prepare('SELECT data FROM events WHERE request_id = ?').get(result.event.requestId).data), result.event);
+  } finally { store.close(); reader.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('identify stores, reuses, matches and validates visitors', async () => {
   const store = openStore(':memory:');
   try {
@@ -228,6 +290,26 @@ test('identify stores, reuses, matches and validates visitors', async () => {
     assert.equal(bounds.event.userAgent, null);
     const unknown = await identify({ store, body: { components: {}, stored: ['forged', signToken('missing', secret)] }, tokenSecret: secret, now: now + 7 });
     assert.equal(unknown.event.method, 'new');
+  } finally { store.close(); }
+});
+
+test('retention-safe visitor lookup, timestamps, secret rotation and URL privacy', async () => {
+  const store = openStore(':memory:');
+  try {
+    const first = await identify({ store, body: { components: {}, url: 'https://a.example/p?token=1#f' }, tokenSecret: 'old', now });
+    assert.equal(first.event.firstSeenAt, null);
+    assert.equal(first.event.lastSeenAt, null);
+    await store.deleteBefore(now + 1, 0);
+    const returned = await identify({ store, body: { components: {}, url: 'https://a.example/p#a?b' }, cookieToken: first.visitorToken, tokenSecret: 'new', oldTokenSecret: 'old', now: now + 1 });
+    assert.equal(returned.event.visitorId, first.event.visitorId);
+    assert.equal(returned.event.method, 'stored');
+    assert.equal(returned.event.firstSeenAt, now);
+    assert.equal(returned.event.lastSeenAt, now);
+    assert.equal(returned.event.url, 'https://a.example/p');
+    assert.equal(verifyToken(returned.visitorToken, 'new'), first.event.visitorId);
+    assert.equal((await identify({ store, body: { components: {}, stored: [first.visitorToken] }, tokenSecret: 'new', now: now + 2 })).event.method, 'new');
+    const full = await identify({ store, body: { components: {}, url: 'https://a.example/p?token=1#f' }, tokenSecret: 'new', fullUrl: true, now: now + 3 });
+    assert.equal(full.event.url, 'https://a.example/p?token=1#f');
   } finally { store.close(); }
 });
 

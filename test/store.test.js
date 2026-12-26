@@ -17,8 +17,9 @@ test('round-trip, duplicate IDs, visitors and candidates', () => {
     const events = [ev({requestId:'a1',timestamp:100,signals:{k:'old'}}),ev({requestId:'a2',timestamp:300,signals:{k:'new'}}),ev({requestId:'b',visitorId:'B',timestamp:200,ipPrefix:'other'}),ev({requestId:'c',visitorId:'C',timestamp:250,ja4:'other'}),ev({requestId:'d',visitorId:'D',timestamp:400,ipPrefix:'other',ja4:'other'}),ev({requestId:'e',visitorId:'E',timestamp:50})];
     for (const e of events) store.saveEvent(e);
     assert.deepEqual(store.getEvent('a2'), events[1]); assert.equal(store.getEvent('missing'), null);
-    assert.equal(store.visitorExists('A'), true); assert.equal(store.visitorExists('a'), false);
+    assert.deepEqual(store.visitor('A'), { firstSeen: 100, lastSeen: 300 }); assert.equal(store.visitor('a'), null);
     assert.throws(() => store.saveEvent(ev({requestId:'a1',visitorId:'changed'})));
+    assert.equal(store.visitor('changed'), null);
     assert.deepEqual(store.getEvent('a1'), events[0]);
     assert.deepEqual(store.candidates({ipPrefix:'203.0.113',ja4:'jaA',since:100}), [{visitorId:'A',signals:{k:'new'}},{visitorId:'C',signals:{k:'value'}},{visitorId:'B',signals:{k:'value'}}]);
     assert.deepEqual(store.candidates({ipPrefix:'203.0.113',ja4:'jaA',since:100,limit:2}).map(x=>x.visitorId), ['A','C']);
@@ -27,6 +28,33 @@ test('round-trip, duplicate IDs, visitors and candidates', () => {
     assert.deepEqual(store.candidates({ipPrefix:'203.0.113',ja4:null,since:0}).find(x=>x.visitorId==='X'), {visitorId:'X',signals:{s:'inFilter'}});
     assert.deepEqual(store.candidates({ipPrefix:null,ja4:null,since:0}), []);
   } finally { store.close(); }
+});
+
+test('unchanged visits skip indexes; changed signals and purged visits index again', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'visitorprint-repeat-'));
+  const file = path.join(dir, 'events.sqlite');
+  const store = openStore(file);
+  const db = new DatabaseSync(file);
+  try {
+    const first = ev({ requestId: 'repeat-1', timestamp: 100, ip: '1.1.1.1', signals: { uaFamily: 'u' } });
+    await store.saveEvent(first).committed;
+    await store.saveEvent({ ...first, requestId: 'repeat-2', timestamp: 200 }).committed;
+    const row = id => db.prepare('SELECT ip_prefix, heavy_key, data FROM events WHERE request_id = ?').get(id);
+    assert.equal(row('repeat-2').ip_prefix, null);
+    assert.equal(row('repeat-2').heavy_key, null);
+    assert.deepEqual(JSON.parse(row('repeat-2').data), { ...first, requestId: 'repeat-2', timestamp: 200 });
+    await store.saveEvent({ ...first, requestId: 'repeat-3', timestamp: 300, signals: { uaFamily: 'changed' } }).committed;
+    assert.notEqual(row('repeat-3').heavy_key, null);
+    store.deleteBefore(301);
+    await store.saveEvent({ ...first, requestId: 'repeat-4', timestamp: 400, signals: { uaFamily: 'changed' } }).committed;
+    assert.notEqual(row('repeat-4').heavy_key, null);
+    await store.saveEvent({ ...first, requestId: 'repeat-5', timestamp: 500, signals: { uaFamily: 'changed' } }).committed;
+    assert.equal(row('repeat-5').heavy_key, null);
+    store.deleteVisitor(first.visitorId);
+    await store.saveEvent({ ...first, requestId: 'repeat-6', timestamp: 600, signals: { uaFamily: 'changed' } }).committed;
+    assert.notEqual(row('repeat-6').heavy_key, null);
+    assert.notEqual(row('repeat-6').ip_prefix, null);
+  } finally { db.close(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('candidates: wideKey keeps the events with that browser and canvas, heavyKey ranks its visitors first', () => {
@@ -45,6 +73,18 @@ test('candidates: wideKey keeps the events with that browser and canvas, heavyKe
   } finally { store.close(); }
 });
 
+test('heavy key finds visitor behind 1500 newer network events by prefix and IP', () => {
+  const store = openStore(':memory:');
+  try {
+    const signals = { uaFamily: 'u', canvas: 'c', fonts: 'f' };
+    const heavyKey = matchKeys(signals).heavyKey;
+    store.saveEvent(ev({ requestId: 'old-heavy', visitorId: 'returning', timestamp: 1, ip: '203.0.113.1', ipPrefix: '203.0.113', signals }));
+    for (let i = 0; i < 1500; i++) store.saveEvent(ev({ requestId: 'new-' + i, visitorId: 'new-' + i, timestamp: i + 2, ip: '203.0.113.2', ipPrefix: '203.0.113', signals: { uaFamily: 'other', canvas: 'x', fonts: 'y' } }));
+    for (const key of [{ ipPrefix: '203.0.113' }, { ip: '203.0.113.1' }])
+      assert.equal(store.candidates({ ...key, since: 0, heavyKey }).some(candidate => candidate.visitorId === 'returning'), true);
+  } finally { store.close(); }
+});
+
 test('visits ordering and limits', () => {
   const store = openStore(':memory:');
   try {
@@ -53,6 +93,23 @@ test('visits ordering and limits', () => {
     for (let i=0;i<60;i++) store.saveEvent(ev({requestId:'w'+i,visitorId:'W',timestamp:i}));
     assert.equal(store.visits('W').length, 50); assert.deepEqual(store.visits('W',{limit:3}).map(e=>e.timestamp), [59,58,57]); assert.deepEqual(store.visits('unknown'), []);
   } finally { store.close(); }
+});
+
+test('same-turn saves share commit; duplicate and close preserve other saves', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'visitorprint-store-')); const file = path.join(dir, 'events.sqlite');
+  const store = openStore(file);
+  const reader = new DatabaseSync(file);
+  try {
+    const first = store.saveEvent(ev({ requestId: 'group-a' }));
+    assert.throws(() => store.saveEvent(ev({ requestId: 'group-a' })));
+    const second = store.saveEvent(ev({ requestId: 'group-b' }));
+    assert.equal(reader.prepare('SELECT COUNT(*) count FROM events').get().count, 0);
+    await Promise.all([first.committed, second.committed]);
+    assert.equal(reader.prepare('SELECT COUNT(*) count FROM events').get().count, 2);
+    store.saveEvent(ev({ requestId: 'close-save' }));
+    store.close();
+    assert.equal(reader.prepare('SELECT COUNT(*) count FROM events').get().count, 3);
+  } finally { reader.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('file database retains data after reopen', () => {
@@ -104,6 +161,7 @@ test('file database uses WAL and saves while another connection reads', () => {
       reader.prepare('SELECT * FROM events').all();
       store.saveEvent(ev({ requestId: 'during-read' }));
       assert.equal(reader.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+      assert.equal(reader.prepare('PRAGMA page_size').get().page_size, 8192);
     } finally { store.close(); }
   } finally {
     if (reader) { reader.exec('ROLLBACK'); reader.close(); }
@@ -126,6 +184,29 @@ test('velocity counts the events and distinct values of a visitor, an IP and a l
     const capped = store.velocity({ visitorId: 'V', now, limit: 2 });
     assert.deepEqual([capped.visitor.earlier, capped.visitor.events], [2, { '5m': 2, '1h': 3, '24h': 3 }], 'the newest `limit` earlier events');
     assert.deepEqual([capped.ip, capped.linkedId], [null, null], 'no IP or linkedId: nothing to count');
+  } finally { store.close(); }
+});
+
+test('velocity of an IP counts events sharing a timestamp', () => {
+  const store = openStore(':memory:');
+  try {
+    const now = 100_000_000;
+    for (const requestId of ['same-a', 'same-b', 'same-c']) store.saveEvent(ev({ requestId, timestamp: now - 1000, ip: '1.1.1.1' }));
+    assert.deepEqual(store.velocity({ ip: '1.1.1.1', now, limit: 10 }).ip.events, { '5m': 4, '1h': 4, '24h': 4 });
+  } finally { store.close(); }
+});
+
+test('velocity handles null country and linkedId with several values in each window', () => {
+  const store = openStore(':memory:');
+  try {
+    const now = 100_000_000;
+    for (const [id, ago, ip] of [['a', 60_000, '1.1.1.1'], ['b', 600_000, '2.2.2.2'], ['c', 7_200_000, '3.3.3.3']])
+      store.saveEvent(ev({ requestId: id, visitorId: 'V', timestamp: now - ago, ip, linkedId: null }));
+    const result = store.velocity({ visitorId: 'V', country: null, linkedId: null, now, limit: 10 });
+    assert.deepEqual(result.visitor.events, { '5m': 2, '1h': 3, '24h': 4 });
+    assert.deepEqual(result.visitor.ip, { '5m': 1, '1h': 2, '24h': 3 });
+    assert.equal(result.ip, null);
+    assert.equal(result.linkedId, null);
   } finally { store.close(); }
 });
 
@@ -161,9 +242,50 @@ test('updateEvent, deleteVisitor and deleteBefore', () => {
     assert.equal(store.deleteBefore(100), 1);
     assert.equal(store.deleteVisitor('A'), 1);
     assert.equal(store.deleteVisitor('A'), 0);
-    assert.equal(store.visitorExists('A'), false);
-    assert.equal(store.visitorExists('K'), true);
+    assert.equal(store.visitor('A'), null);
+    assert.notEqual(store.visitor('K'), null);
   } finally { store.close(); }
+});
+
+test('delete clears cached signals before visitor and highest-id reuse', () => {
+  const store = openStore(':memory:');
+  try {
+    const query = { ipPrefix: '203.0.113', since: 0 };
+    store.saveEvent(ev({ requestId: 'before-visitor-delete', signals: { old: true } }));
+    assert.deepEqual(store.candidates(query)[0].signals, { old: true });
+    store.deleteVisitor('A');
+    store.saveEvent(ev({ requestId: 'after-visitor-delete', signals: { fresh: true } }));
+    assert.deepEqual(store.candidates(query)[0].signals, { fresh: true });
+    store.deleteBefore(101);
+    store.saveEvent(ev({ requestId: 'after-highest-id-delete', signals: { newest: true } }));
+    assert.deepEqual(store.candidates(query)[0].signals, { newest: true });
+  } finally { store.close(); }
+});
+
+test('deleteVisitor and final purge remove deleted text from SQLite files', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'visitorprint-store-')); const file = path.join(dir, 'events.sqlite');
+  try {
+    const store = openStore(file);
+    try {
+      store.saveEvent(ev({ requestId: 'erase', visitorId: 'erase-visitor-unique', deviceKey: 'erase-device-unique' }));
+      store.getEvent('erase');
+      assert.equal(store.deleteVisitor('erase-visitor-unique'), 1);
+      assert.equal(store.deleteVisitor('erase-visitor-unique'), 0);
+      for (const path of [file, file + '-wal']) {
+        const bytes = fs.readFileSync(path);
+        assert.equal(bytes.includes(Buffer.from('erase-visitor-unique')), false);
+        assert.equal(bytes.includes(Buffer.from('erase-device-unique')), false);
+      }
+      store.saveEvent(ev({ requestId: 'purge', visitorId: 'purge-visitor-unique', deviceKey: 'purge-device-unique' }));
+      store.getEvent('purge');
+      assert.equal(store.deleteBefore(101, 101), 1);
+      for (const path of [file, file + '-wal']) {
+        const bytes = fs.readFileSync(path);
+        assert.equal(bytes.includes(Buffer.from('purge-visitor-unique')), false);
+        assert.equal(bytes.includes(Buffer.from('purge-device-unique')), false);
+      }
+    } finally { store.close(); }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('a table from an older version gains the new columns', () => {
@@ -171,12 +293,17 @@ test('a table from an older version gains the new columns', () => {
   try {
     const old = new DatabaseSync(file);
     old.exec('CREATE TABLE events (id INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, visitor_id TEXT NOT NULL, ts BIGINT NOT NULL, ip_prefix TEXT, ja4 TEXT, asn BIGINT, data TEXT NOT NULL)');
-    old.prepare('INSERT INTO events (request_id, visitor_id, ts, data) VALUES (?, ?, ?, ?)').run('o', 'A', 1, JSON.stringify(ev({ requestId: 'o', timestamp: 1 })));
+    old.exec('ALTER TABLE events ADD COLUMN device_key TEXT; ALTER TABLE events ADD COLUMN android_key TEXT');
+    old.prepare('INSERT INTO events (request_id, visitor_id, ts, device_key, data) VALUES (?, ?, ?, ?, ?)').run('o', 'A', 1, 'legacy', JSON.stringify(ev({ requestId: 'o', timestamp: 1 })));
     old.close();
     for (let i = 0; i < 2; i++) {
       const store = openStore(file);
       try {
         assert.equal(store.getEvent('o').requestId, 'o');
+        assert.deepEqual(store.visitor('A'), { firstSeen: 1, lastSeen: i ? 100 : 1 });
+        assert.equal(store.deviceVisitor('legacy'), 'A');
+        assert.equal(store.deviceVisitor('missing'), null);
+        assert.equal(store.visitor('new'), null);
         store.saveEvent(ev({ requestId: 'n' + i, ip: '1.1.1.1' }));
         assert.equal(store.velocity({ visitorId: 'A', ip: '1.1.1.1', now: 200, limit: 10 }).ip.earlier, i + 1);
       } finally { store.close(); }

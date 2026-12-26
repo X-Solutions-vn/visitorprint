@@ -156,14 +156,25 @@ export function ipSignals(ipInfo) {
   };
 }
 
-// Calls for one IP prefix run one after another: two first visits of a browser arriving together (two tabs, a page calling
-// get() twice) must not both look up before either saves, which awaiting the store would otherwise allow. The queue covers
-// one process; a store with locked() (Postgres) extends it across processes, and the queue keeps waiting calls from each
-// holding a pooled connection.
+// Calls without a known stored visitor queue by IP prefix: two first visits arriving together must not both look up before
+// either saves. Known visitors skip the queue and database lock because they need no lookup. The queue keeps waiting calls
+// from holding pooled connections; locked() extends it across processes.
 const queues = new Map();
 export function identify(options) {
-  const key = ipPrefix(options.ip);
   const { store } = options;
+  const key = ipPrefix(options.ip);
+  const tokens = [options.cookieToken, ...(Array.isArray(options.body?.stored) ? options.body.stored : [])].filter(token => typeof token === 'string').slice(0, 5);
+  const run = tokens.length ? storedVisitor(options).then(found => {
+    if (found) return identifyNow({ ...options, stored: found });
+    return queuedIdentify(options, store, key);
+  }) : queuedIdentify(options, store, key);
+  return run.then(async result => {
+    await result.committed;
+    return { event: result.event, visitorToken: result.visitorToken };
+  });
+}
+
+function queuedIdentify(options, store, key) {
   const run = (queues.get(key) ?? Promise.resolve()).then(() => store.locked ? store.locked(key, s => identifyNow({ ...options, store: s })) : identifyNow(options));
   const tail = run.catch(() => {});
   queues.set(key, tail);
@@ -171,25 +182,35 @@ export function identify(options) {
   return run;
 }
 
+async function storedVisitor({ store, body, cookieToken, tokenSecret, oldTokenSecret }) {
+  const tokens = [cookieToken, ...(Array.isArray(body?.stored) ? body.stored : [])].filter(token => typeof token === 'string').slice(0, 5);
+  for (const token of tokens) {
+    const id = verifyToken(token, tokenSecret) ?? (typeof oldTokenSecret === 'string' && oldTokenSecret ? verifyToken(token, oldTokenSecret) : null);
+    // Tokens from before fuzzy ancestry was marked have no suffix and count as verified.
+    const marked = id?.endsWith(FUZZY_MARK) ?? false;
+    const candidateId = marked ? id.slice(0, -FUZZY_MARK.length) : id;
+    const visitor = candidateId ? await store.visitor(candidateId) : null;
+    if (visitor) return { visitorId: candidateId, visitor, fuzzyToken: marked };
+  }
+  return null;
+}
+
 // The store may be synchronous (SQLite) or return promises (Postgres); every call is awaited.
 // highActivity: more events of the visitor in 24 hours than this flags it (Fingerprint flags its customer's top 2%); 0 = off.
-async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, highActivity = 100, webhookDue = null }) {
+async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, oldTokenSecret = null, fullUrl = false, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, highActivity = 100, webhookDue = null, stored = null }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
   const signals = signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
   const prefix = ipPrefix(ip);
-  const tokens = [cookieToken, ...(Array.isArray(body.stored) ? body.stored : [])].filter(token => typeof token === 'string').slice(0, 5);
-  let visitorId = null, method, score, fuzzyToken = false;
-  for (const token of tokens) {
-    const id = verifyToken(token, tokenSecret);
-    const marked = id?.endsWith(FUZZY_MARK) ?? false;
-    const candidateId = marked ? id.slice(0, -FUZZY_MARK.length) : id;
-    // Tokens from before fuzzy ancestry was marked have no suffix and count as verified.
-    if (candidateId && await store.visitorExists(candidateId)) {
-      visitorId = candidateId;
-      fuzzyToken = marked;
+  let visitorId = stored?.visitorId ?? null, method, score, fuzzyToken = stored?.fuzzyToken ?? false, visitor = stored?.visitor ?? null;
+  if (stored) {
+    method = 'stored';
+    score = 1;
+  } else {
+    const found = await storedVisitor({ store, body, cookieToken, tokenSecret, oldTokenSecret });
+    if (found) {
+      ({ visitorId, visitor, fuzzyToken } = found);
       method = 'stored';
       score = 1;
-      break;
     }
   }
   // A body with `device` comes from an app (README, Apps). An app is never fuzzy-matched: every unit of a model sends the
@@ -198,7 +219,13 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
   // app signed with the same key made another one first.
   const app = body.device != null, device = deviceKey(body.device, tokenSecret), android = deviceKey(body.device, tokenSecret, ['androidId']);
   if (!visitorId && device) {
-    visitorId = await store.deviceVisitor(device) ?? (android && await store.androidVisitor(android));
+    const oldDevice = oldTokenSecret ? deviceKey(body.device, oldTokenSecret) : null;
+    const oldAndroid = oldTokenSecret ? deviceKey(body.device, oldTokenSecret, ['androidId']) : null;
+    for (const key of [device, oldDevice, android, oldAndroid]) {
+      if (!key) continue;
+      visitorId = await store.deviceVisitor(key);
+      if (visitorId) break;
+    }
     if (visitorId) { method = 'device'; score = 1; }
   }
   let m = { visitorId: null, score: 0 };
@@ -216,13 +243,16 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       const handheld = /Mobi|Android|iPhone|iPad|iPod/.test(ua) || (/Macintosh|X11; Linux/.test(ua) && body.components.touchSupport?.value?.maxTouchPoints > 0);
       const since = now - candidateDays * 86400000;
       const { wideKey, heavyKey } = matchKeys(signals);
-      const [nearCandidates, wideCandidates] = await Promise.all([
-        store.candidates({ ...(handheld && prefix?.includes('.') ? { ip } : { ipPrefix: prefix }), ja4: null, since, perVisitor: 3, heavyKey }),
-        handheld ? [] : store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3, heavyKey, wideKey }),
-      ]);
-      const near = bestMatch(signals, nearCandidates, threshold);
-      const wide = bestMatch(signals, wideCandidates, Math.max(threshold, wideThreshold));
-      m = (wide.visitorId || !near.visitorId) && wide.score > near.score ? wide : near;
+      const options = { ...(handheld && prefix?.includes('.') ? { ip } : { ipPrefix: prefix }), ja4: null, since, perVisitor: 3, heavyKey };
+      // Most returning visitors without a token are found here, so the 1,000-row scan is not needed.
+      const alike = heavyKey ? bestMatch(signals, await store.candidates({ ...options, alike: 20 }), threshold) : null;
+      const near = alike?.score === 1 ? alike : bestMatch(signals, await store.candidates(options), threshold);
+      m = near;
+      if (!handheld && near.score < 1) {
+        const wideCandidates = await store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3, heavyKey, wideKey });
+        const wide = bestMatch(signals, wideCandidates, Math.max(threshold, wideThreshold));
+        if (wide.score > near.score) m = wide;
+      }
     }
     if (m.visitorId) {
       visitorId = m.visitorId;
@@ -234,6 +264,7 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       score = 1 - m.score;
     }
   }
+  visitor ??= visitorId && method !== 'new' ? await store.visitor(visitorId) : null;
   const bot = detectBot(body.botd);
   const linkedId = typeof body.linkedId === 'string' ? body.linkedId.slice(0, 256) : null;
   const counts = await velocity(store, { visitorId, ip, country: ipInfo?.country ?? null, linkedId }, now);
@@ -246,6 +277,8 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     confidence: { score: Math.round(score * 1000) / 1000 },
     verified: method !== 'fuzzy' && !fuzzyToken,
     timestamp: now,
+    firstSeenAt: method === 'new' ? null : visitor?.firstSeen ?? null,
+    lastSeenAt: method === 'new' ? null : visitor?.lastSeen ?? null,
     ip: ip ?? null,
     ipPrefix: prefix,
     ja4: ja4 ?? null,
@@ -260,7 +293,8 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     userAgent: userAgent ?? null,
     deviceKey: device,
     androidKey: android,
-    url: typeof body.url === 'string' ? body.url.slice(0, 2048) : null,
+    // Queries and fragments carry reset and login tokens and e-mail addresses.
+    url: typeof body.url === 'string' ? (fullUrl ? body.url : body.url.split(/[?#]/, 1)[0]).slice(0, 2048) : null,
     linkedId,
     tag: plainTag(body.tag),
     bot,
@@ -273,6 +307,6 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     signals,
   };
   event.suspectScore = { result: suspectScore(event) };
-  await store.saveEvent(event, webhookDue);
-  return { event, visitorToken: signToken(visitorId + (event.verified ? '' : FUZZY_MARK), tokenSecret) };
+  const saved = await store.saveEvent(event, webhookDue);
+  return { event, visitorToken: signToken(visitorId + (event.verified ? '' : FUZZY_MARK), tokenSecret), committed: saved?.committed };
 }

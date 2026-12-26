@@ -8,6 +8,9 @@ export interface Event {
   /** false: linked to the visitor by similarity only, now or when its token was given (README, How a visitor is identified). */
   verified?: boolean;
   timestamp: number;
+  /** Unix ms before this visit; null for a new visitor. */
+  firstSeenAt?: number | null;
+  lastSeenAt?: number | null;
   linkedId: string | null;
   tag: Record<string, unknown> | null;
   suspect?: boolean;

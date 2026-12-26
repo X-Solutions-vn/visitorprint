@@ -170,10 +170,25 @@ export async function load({ endpoint = '', frame = null } = {}) {
       if (phone) components.phoneScreen = { value: phone };
       const stored = [lsGet(), idbToken].filter(t => typeof t === 'string');
       const checks = { devtoolsMs: devtoolsMs(), canvasNoise: canvasNoise(), overridden: overridden(), input };
+      // Send only hashes for large values the server never reads; keep FingerprintJS's reused components untouched.
+      let requestComponents = components;
+      if (globalThis.crypto?.subtle) {
+        try {
+          requestComponents = { ...components };
+          for (const name of ['canvas', 'webGlExtensions']) {
+            const value = components[name]?.value;
+            if (value === undefined) continue;
+            const bytes = new TextEncoder().encode(JSON.stringify(value));
+            const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+            const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('').slice(0, 12);
+            requestComponents[name] = { hash };
+          }
+        } catch { requestComponents = components; }
+      }
       const res = await fetch(endpoint + '/identify', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ components, botd: botd.getComponents() ?? null, stored, incognito: isIncognito, url: location.href, linkedId, tag, checks }),
+        body: JSON.stringify({ components: requestComponents, botd: botd.getComponents() ?? null, stored, incognito: isIncognito, url: location.href, linkedId, tag, checks }),
       });
       if (!res.ok) throw new Error('identify failed: HTTP ' + res.status);
       const { token, ...result } = await res.json();

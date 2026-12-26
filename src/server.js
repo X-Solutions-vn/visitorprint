@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { openStore, openPgStore } from './store.js';
 import { identify, ipPrefix, plainTag } from './identify.js';
 import { ja4 as getJa4 } from './ja4.js';
@@ -157,7 +158,7 @@ async function readJson(req, max, json) {
 // (through Cloudflare a client's own x-ja4 and cf-ja4 reached the server), so name only one the edge always overwrites.
 // rateLimit: high enough for an office behind one address, while one address cannot flood the store. highActivity: see identify().
 // ja4plus: record JA4H and (Linux) JA4T, FoxIO License 1.1 (see src/ja4plus.js); only without a proxy, which sends its own.
-export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 600, highActivity = undefined, ja4plus = false } = {}) {
+export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 600, highActivity = undefined, ja4plus = false, oldTokenSecret = null, fullUrl = false, retentionDays = 90 } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
   const allow = rateLimit > 0 ? rateLimiter(rateLimit) : null;
   // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
@@ -169,6 +170,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
   const rawSockets = new Set();
   let closed = false;
   let webhookTick = false;
+  let retentionTick = false;
   const webhookTimer = webhook ? setInterval(async () => {
     if (webhookTick || closed) return;
     webhookTick = true;
@@ -178,6 +180,20 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
     } catch (error) { if (!closed) console.error('webhook: ' + error.message); }
     finally { webhookTick = false; }
   }, 1000).unref() : null;
+  const purge = async () => {
+    if (retentionTick || closed) return;
+    retentionTick = true;
+    try {
+      const now = Date.now();
+      const cutoff = now - retentionDays * DAY;
+      // The cookie lasts a year, so its visitor is remembered as long.
+      const seen = now - Math.max(retentionDays, 365) * DAY;
+      while (!closed && await store.deleteBefore(cutoff, seen) > 0) await yieldTurn();
+    } catch (error) { if (!closed) console.error('retention: ' + error.message); }
+    finally { retentionTick = false; }
+  };
+  const retentionTimer = retentionDays > 0 ? setInterval(purge, 3600000).unref() : null;
+  if (retentionDays > 0) purge();
   // ponytail: poll once a second through a partial index, 100 at a time. Deliveries are at least once (a crash between receiver answer and setWebhook sends again); receivers drop a repeated requestId.
   // handler: for a Node backend to mount under a path of its own (Express: app.use('/fp', handler)), before any body parser.
   // There the backend's server owns the sockets: no JA4 or JA4T of its own (fingerproxy or ja4Header give JA4).
@@ -213,7 +229,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         let result;
         const ja4h = ja4plus ? getJa4h(req) : null;
         const ja4t = req.socket.ja4t ?? null;
-        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ja4h, ja4t, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret, highActivity, webhookDue: webhook ? Date.now() + WEBHOOK_LEASE : null }); }
+        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ja4h, ja4t, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret, oldTokenSecret, fullUrl, highActivity, webhookDue: webhook ? Date.now() + WEBHOOK_LEASE : null }); }
         catch (error) { if (error instanceof TypeError) { json(400, { error: 'invalid_body' }); return; } throw error; }
         const response = { requestId: result.event.requestId, visitorId: result.event.visitorId, visitorFound: result.event.visitorFound, confidence: result.event.confidence, token: result.visitorToken };
         if (sealKey) response.sealedResult = seal(result.event, sealKey);
@@ -262,7 +278,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
           await store.updateEvent(id, change);
           json(200, {});
         } else if (route === 'DELETE visitors') {
-          // Every event of the visitor goes; its stored tokens then point at no visitor, so the browser gets a new ID.
+          // Events, devices and the visitor go; its stored tokens then name no visitor.
           if (await store.deleteVisitor(id) > 0) json(200, {}); else json(404, { error: 'not_found' });
         } else if (route === 'GET visitors') {
           const rawLimit = params.get('limit');
@@ -358,6 +374,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
     close() {
       closed = true;
       if (webhookTimer) clearInterval(webhookTimer);
+      if (retentionTimer) clearInterval(retentionTimer);
       for (const socket of rawSockets) socket.destroy();
       server.closeAllConnections();
       const listener = front ?? server;
@@ -383,14 +400,8 @@ async function main() {
   const geo = process.env.GEO_DB || process.env.IP_LISTS ? openGeo(process.env.GEO_DB?.split(',') ?? [], lists) : null;
   const p0f = process.env.P0F_SOCKET ? openP0f(process.env.P0F_SOCKET) : null;
   const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', ja4Header: process.env.JA4_HEADER || undefined, geo, p0f,
-    rateLimit: process.env.RATE_LIMIT ? Number(process.env.RATE_LIMIT) : undefined, highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined, ja4plus: process.env.JA4PLUS === '1' });
-  // RETENTION_DAYS: events older than that are deleted at startup and every hour.
-  const days = Number(process.env.RETENTION_DAYS ?? 0);
-  if (days > 0) {
-    const purge = async () => { try { await store.deleteBefore(Date.now() - days * DAY); } catch (error) { console.error('retention: ' + error.message); } };
-    purge();
-    setInterval(purge, 3600000).unref();
-  }
+    rateLimit: process.env.RATE_LIMIT ? Number(process.env.RATE_LIMIT) : undefined, highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined, ja4plus: process.env.JA4PLUS === '1',
+    oldTokenSecret: process.env.TOKEN_SECRET_OLD || null, fullUrl: process.env.FULL_URL === '1', retentionDays: process.env.RETENTION_DAYS ? Number(process.env.RETENTION_DAYS) : undefined });
   const { url } = await app.listen(Number(process.env.PORT ?? (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');
   console.log('visitorprint listening on ' + url);
 }

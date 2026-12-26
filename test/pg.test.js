@@ -47,6 +47,10 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
       }
       for (const e of events) { lite.saveEvent(e); await store.saveEvent(e); }
       await assert.rejects(store.saveEvent({ ...events[0], visitorId: 'changed' }), { code: '23505' });
+      await assert.rejects(store.saveEvent({ requestId: events[0].requestId, visitorId: 'orphan', timestamp: events[0].timestamp, deviceKey: 'orphan-device', androidKey: 'orphan-android', signals: {} }), { code: '23505' });
+      assert.equal(await store.visitor('orphan'), null);
+      assert.equal(await store.deviceVisitor('orphan-device'), null);
+      assert.equal(await store.deviceVisitor('orphan-android'), null);
       const keys = [{}, matchKeys(events[0].signals), { heavyKey: matchKeys(events[7].signals).heavyKey }, { wideKey: matchKeys(events[1].signals).wideKey }];
       for (const ipPrefix of [...prefixes, '192.0.2']) for (const asn of [...asns, 1]) for (const ja4 of [...ja4s, 't13d1516h2_8daaf6152771_000000000000'])
         for (const [since, limit, perVisitor] of [[0, 500, 1], [1_700_000_000_020, 500, 3], [0, 5, 3], [1_700_000_000_039, 2, 1]]) for (const key of keys) {
@@ -59,15 +63,15 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
       }
       for (let v = 0; v < 24; v++) {
         for (const limit of [1, 3, 50]) assert.deepEqual(await store.visits('V' + v, { limit }), lite.visits('V' + v, { limit }));
-        assert.equal(await store.visitorExists('V' + v), lite.visitorExists('V' + v));
+        assert.deepEqual(await store.visitor('V' + v), lite.visitor('V' + v));
       }
-      assert.equal(await store.visitorExists('v1'), false);
+      assert.equal(await store.visitor('v1'), null);
       // Device and Android keys (apps): the latest event with the key names the visitor.
       for (const [i, key] of [[0, 'k0'], [1, 'k1'], [2, 'k0']]) { const e = { ...events[i], requestId: 'd' + i, timestamp: 1_700_000_000_100 + i, deviceKey: key, androidKey: 'a' + key }; lite.saveEvent(e); await store.saveEvent(e); }
       for (const key of ['k0', 'k1', 'none']) assert.equal(await store.deviceVisitor(key), lite.deviceVisitor(key));
-      for (const key of ['ak0', 'ak1', 'k0']) assert.equal(await store.androidVisitor(key), lite.androidVisitor(key));
+      for (const key of ['ak0', 'ak1', 'k0']) assert.equal(await store.deviceVisitor(key), lite.deviceVisitor(key));
       assert.equal(await store.deviceVisitor('k0'), events[2].visitorId);
-      assert.equal(await store.androidVisitor('ak0'), events[2].visitorId);
+      assert.equal(await store.deviceVisitor('ak0'), events[2].visitorId);
       for (const e of events) assert.deepEqual(await store.getEvent(e.requestId), e);
       assert.equal(await store.getEvent('missing'), null);
       assert.equal((await store.visits('V1')).length, 9);
@@ -99,15 +103,53 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
 
   await t.test('a table from an older version gains the new columns, with several processes opening it', async () => {
     const legacy = 'visitorprint_old_' + randomBytes(4).toString('hex');
-    await admin.query(`CREATE SCHEMA ${legacy}; CREATE TABLE ${legacy}.events (id BIGSERIAL PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, visitor_id TEXT NOT NULL, ts BIGINT NOT NULL, ip_prefix TEXT, ja4 TEXT, asn BIGINT, data TEXT NOT NULL)`);
+    await admin.query(`CREATE SCHEMA ${legacy}; CREATE TABLE ${legacy}.events (id BIGSERIAL PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, visitor_id TEXT NOT NULL, ts BIGINT NOT NULL, ip_prefix TEXT, ja4 TEXT, asn BIGINT, data TEXT NOT NULL); ALTER TABLE ${legacy}.events ADD COLUMN device_key TEXT, ADD COLUMN android_key TEXT`);
     try {
+      await admin.query(`INSERT INTO ${legacy}.events (request_id, visitor_id, ts, data, device_key, android_key) VALUES ('old-1', 'A', 10, '{}', 'device-A', NULL), ('old-2', 'A', 20, '{}', NULL, 'android-A')`);
       const scopedOld = url + (url.includes('?') ? '&' : '?') + 'options=' + encodeURIComponent('-c search_path=' + legacy);
       const opened = await Promise.all([1, 2, 3].map(() => openPgStore(scopedOld)));
       try {
+        assert.deepEqual(await opened[1].visitor('A'), { firstSeen: 10, lastSeen: 20 });
+        assert.equal(await opened[1].deviceVisitor('device-A'), 'A');
+        assert.equal(await opened[1].deviceVisitor('android-A'), 'A');
         await opened[0].saveEvent({ requestId: 'o', visitorId: 'A', timestamp: 1, ip: '1.1.1.1', signals: {} });
         assert.equal((await opened[1].velocity({ visitorId: 'A', ip: '1.1.1.1', now: 2, limit: 10 })).ip.earlier, 1);
       } finally { for (const s of opened) await s.close(); }
     } finally { await admin.query(`DROP SCHEMA ${legacy} CASCADE`); }
+  });
+
+  await t.test('batched saves isolate duplicate calls and rollbacks forget repeat keys', async () => {
+    const store = await open();
+    const originalQuery = pg.Client.prototype.query;
+    let queryCount = 0;
+    pg.Client.prototype.query = function (...args) { queryCount++; return originalQuery.apply(this, args); };
+    try {
+      const calls = Array.from({ length: 200 }, (_, i) => store.saveEvent({ requestId: 'batch-' + i, visitorId: 'batch-' + i, timestamp: 1_700_000_100_000 + i, signals: {} }));
+      await Promise.all(calls);
+    } finally { pg.Client.prototype.query = originalQuery; }
+    assert.ok(queryCount < 60, `200 concurrent saves used ${queryCount} queries`);
+    const countClient = new pg.Client({ connectionString: scoped });
+    await countClient.connect();
+    const count = await countClient.query('SELECT COUNT(*) FROM events WHERE request_id LIKE $1', ['batch-%']);
+    await countClient.end();
+    assert.equal(Number(count.rows[0].count), 200);
+    const duplicate = await Promise.allSettled([
+      store.saveEvent({ requestId: 'batch-duplicate', visitorId: 'batch-dupe-a', timestamp: 1, signals: {} }),
+      store.saveEvent({ requestId: 'batch-duplicate', visitorId: 'batch-dupe-b', timestamp: 1, signals: {} }),
+    ]);
+    assert.equal(duplicate.filter(result => result.status === 'rejected').length, 1);
+    const event = { requestId: 'rollback-1', visitorId: 'rollback-v', timestamp: 1_700_000_200_000, ip: '1.1.1.1', ipPrefix: '1.1.1', signals: { uaFamily: 'same' } };
+    await store.saveEvent(event);
+    await assert.rejects(store.locked('rollback-test', async locked => {
+      await locked.saveEvent({ ...event, requestId: 'rollback-2', timestamp: event.timestamp + 1 });
+      throw new Error('rollback');
+    }), /rollback/);
+    await store.saveEvent({ ...event, requestId: 'rollback-3', timestamp: event.timestamp + 2 });
+    const scopedClient = new pg.Client({ connectionString: scoped });
+    await scopedClient.connect();
+    const row = await scopedClient.query('SELECT heavy_key FROM events WHERE request_id = $1', ['rollback-3']);
+    await scopedClient.end();
+    assert.notEqual(row.rows[0].heavy_key, null);
   });
 
   await t.test('two stores lease each webhook to only one process', async () => {

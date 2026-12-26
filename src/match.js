@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { hash } from 'node:crypto';
 import { ja4Stable } from './ja4.js';
 import { sources } from '@fingerprintjs/fingerprintjs';
 
@@ -20,7 +20,7 @@ export const WIDE_THRESHOLD = 0.95;
 // leaving a similarity of 0.76), so they are left out for it. Its User-Agent is Chrome's; its client hints name it.
 const BRAVE_RANDOMISED = new Set(['canvas', 'audio', 'plugins', 'hardwareConcurrency', 'deviceMemory']);
 const COMPONENT_NAMES = new Set([...Object.keys(sources), 'phoneScreen']);
-function h12(s) { return createHash('sha256').update(s).digest('hex').slice(0, 12); }
+function h12(s) { return hash('sha256', s).slice(0, 12); }
 export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } = {}) {
   const signals = {};
   const brave = Array.isArray(components?.userAgentData?.value?.brands) && components.userAgentData.value.brands.includes('Brave');
@@ -30,6 +30,7 @@ export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } =
       if (!COMPONENT_NAMES.has(name)) continue;
       if (brave && BRAVE_RANDOMISED.has(name)) continue;
       if (component !== null && typeof component === 'object' && Object.hasOwn(component, 'value') && component.value !== undefined) signals[name] = h12(JSON.stringify(component.value));
+      else if (['canvas', 'webGlExtensions'].includes(name) && typeof component?.hash === 'string' && /^[0-9a-f]{12}$/.test(component.hash)) signals[name] = component.hash;
     }
   }
   if (typeof ja4 === 'string' && ja4.length) signals.ja4 = h12(ja4Stable(ja4));
@@ -61,18 +62,19 @@ export function similarity(a, b) {
 }
 export function bestMatch(signals, candidates, threshold = THRESHOLD) {
   let visitorId = null, score = 0;
-  for (const candidate of candidates) {
+  for (const { visitorId: candidateId, signals: candidateSignals } of candidates) {
     let shared = 0, visitTotal = 0, candidateTotal = 0;
     for (const key of Object.keys(signals)) {
       const weight = WEIGHTS[key] ?? 1;
       visitTotal += weight;
-      if (Object.hasOwn(candidate.signals, key)) shared += weight;
+      if (Object.hasOwn(candidateSignals, key)) shared += weight;
     }
-    for (const key of Object.keys(candidate.signals)) candidateTotal += WEIGHTS[key] ?? 1;
+    for (const key of Object.keys(candidateSignals)) candidateTotal += WEIGHTS[key] ?? 1;
     const overlap = Math.max(visitTotal, candidateTotal) ? shared / Math.max(visitTotal, candidateTotal) : 0;
     if (overlap < MIN_OVERLAP) continue;
-    const candidateScore = similarity(signals, candidate.signals);
-    if (visitorId === null || candidateScore > score) { score = candidateScore; visitorId = candidate.visitorId; }
+    const candidateScore = similarity(signals, candidateSignals);
+    if (visitorId === null || candidateScore > score) { score = candidateScore; visitorId = candidateId; }
+    if (score === 1) break;
   }
   return score >= threshold ? { visitorId, score } : { visitorId: null, score };
 }

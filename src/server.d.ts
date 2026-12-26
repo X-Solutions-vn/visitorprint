@@ -32,6 +32,12 @@ export interface ServerOptions {
   rateLimit?: number;
   highActivity?: number;
   ja4plus?: boolean;
+  /** Accept previous visitor tokens and device keys while rotating tokenSecret. */
+  oldTokenSecret?: string | null;
+  /** Store query strings and fragments in event URLs. */
+  fullUrl?: boolean;
+  /** Event retention in days; 0 keeps all events. */
+  retentionDays?: number;
 }
 
 export interface VisitorPrintServer {
