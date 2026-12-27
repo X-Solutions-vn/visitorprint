@@ -9,9 +9,12 @@ export const WEIGHTS = {
   dateTimeLocale: 2, platform: 3, userAgentData: 3, touchSupport: 2,
   colorGamut: 2, ja4: 6, uaFamily: 4, http2: 3, headerOrder: 2, phoneScreen: 3,
 };
-// Hard gates: another browser family, or a phone with another screen width, is another device whatever else matches.
-const GATES = ['uaFamily', 'phoneScreen'];
-export const THRESHOLD = 0.85;
+// Hard gates: another browser family, a phone with another screen width, or other hardware is another device whatever else matches.
+// CPU cores count only when both visits report memory: Safari and Firefox do not, and may clamp or fake the core count.
+const GATES = ['uaFamily', 'phoneScreen', 'webGlBasics', 'deviceMemory'];
+// On another network only near-identical visitors match, and one with another time zone or language is more likely a stranger with the same model.
+export const WIDE_GATES = ['timezone', 'languages'];
+export const THRESHOLD = 0.8;
 // The share of the richer side's total weight that both sides must have, since similarity() compares only shared signals. A browser missing WebGL and audio still shares 0.79 of its signals.
 export const MIN_OVERLAP = 0.7;
 // For candidates from another network that share only the ASN or the JA4 with the visitor (thousands of browsers do).
@@ -50,8 +53,9 @@ export function matchKeys(signals) {
   const key = names => h12(JSON.stringify(names.map(name => signals?.[name] ?? null)));
   return { wideKey: key(['uaFamily', 'canvas']), heavyKey: key(HEAVY) };
 }
-export function similarity(a, b) {
-  if (GATES.some(key => a[key] !== undefined && b[key] !== undefined && a[key] !== b[key])) return 0;
+export function similarity(a, b, gates = []) {
+  if ([...GATES, ...gates].some(key => a[key] !== undefined && b[key] !== undefined && a[key] !== b[key])) return 0;
+  if (a.deviceMemory !== undefined && b.deviceMemory !== undefined && a.hardwareConcurrency !== undefined && b.hardwareConcurrency !== undefined && a.hardwareConcurrency !== b.hardwareConcurrency) return 0;
   let total = 0, equal = 0;
   for (const key of Object.keys(a)) if (Object.hasOwn(b, key)) {
     const weight = WEIGHTS[key] ?? 1;
@@ -60,7 +64,7 @@ export function similarity(a, b) {
   }
   return total ? equal / total : 0;
 }
-export function bestMatch(signals, candidates, threshold = THRESHOLD) {
+export function bestMatch(signals, candidates, threshold = THRESHOLD, gates = []) {
   let visitorId = null, score = 0;
   for (const { visitorId: candidateId, signals: candidateSignals } of candidates) {
     let shared = 0, visitTotal = 0, candidateTotal = 0;
@@ -72,7 +76,7 @@ export function bestMatch(signals, candidates, threshold = THRESHOLD) {
     for (const key of Object.keys(candidateSignals)) candidateTotal += WEIGHTS[key] ?? 1;
     const overlap = Math.max(visitTotal, candidateTotal) ? shared / Math.max(visitTotal, candidateTotal) : 0;
     if (overlap < MIN_OVERLAP) continue;
-    const candidateScore = similarity(signals, candidateSignals);
+    const candidateScore = similarity(signals, candidateSignals, gates);
     if (visitorId === null || candidateScore > score) { score = candidateScore; visitorId = candidateId; }
     if (score === 1) break;
   }

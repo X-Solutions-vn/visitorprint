@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { detect, detectors } from '@fingerprintjs/botd';
-import { signalsFrom, bestMatch, matchKeys, THRESHOLD, WIDE_THRESHOLD } from './match.js';
+import { signalsFrom, bestMatch, matchKeys, THRESHOLD, WIDE_THRESHOLD, WIDE_GATES } from './match.js';
 import { detectVpn, ipv6Groups } from './network.js';
 
 export const MIN_SIGNALS = 10;
@@ -250,8 +250,9 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       m = near;
       if (!handheld && near.score < 1) {
         const wideCandidates = await store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3, heavyKey, wideKey });
-        const wide = bestMatch(signals, wideCandidates, Math.max(threshold, wideThreshold));
-        if (wide.score > near.score) m = wide;
+        const wide = bestMatch(signals, wideCandidates, Math.max(threshold, wideThreshold), WIDE_GATES);
+        // A closer candidate that missed its bar must not hide a match on this network.
+        if ((wide.visitorId || !near.visitorId) && wide.score > near.score) m = wide;
       }
     }
     if (m.visitorId) {

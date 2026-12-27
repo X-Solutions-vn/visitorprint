@@ -112,7 +112,7 @@ test('heavy-key first lookup finds returning visitors within 20 rows and falls b
   } finally { base.close(); }
 });
 
-test('a candidate from the same /24 needs 0.85, one sharing only the ASN or JA4 needs 0.95', async () => {
+test('a candidate from the same /24 needs 0.80, one sharing only the ASN or JA4 needs 0.95', async () => {
   const store = openStore(':memory:');
   try {
     const visit = async (ip, change = () => {}) => {
@@ -128,6 +128,62 @@ test('a candidate from the same /24 needs 0.85, one sharing only the ASN or JA4 
     assert.equal((await visit('203.0.113.8', travelled)).visitorId, home.visitorId);
     // The best score that passes its bar wins: an identical visitor sharing the JA4 beats the 0.93 one on this /24.
     assert.equal((await visit('198.51.100.8')).visitorId, home.visitorId);
+  } finally { store.close(); }
+});
+
+test('hardware and timezone gates differ by network, and browser updates still match locally', async () => {
+  const store = openStore(':memory:');
+  try {
+    const visit = async (ip, change = () => {}) => {
+      const body = structuredClone(fixture);
+      change(body.components);
+      return (await identify({ store, body, ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now })).event;
+    };
+    const home = await visit('203.0.113.7');
+    const update = await visit('203.0.113.8', c => { c.canvas.value = 'updated canvas'; c.audio.value = 'updated audio'; });
+    assert.deepEqual([update.method, update.visitorId], ['fuzzy', home.visitorId]);
+    for (const [key, value] of [['timezone', 'Asia/Tokyo'], ['languages', [['ja-JP']]]]) {
+      const isolated = openStore(':memory:');
+      try {
+        const changedVisit = async (ip, changed = false) => {
+          const body = structuredClone(fixture);
+          if (changed) body.components[key].value = value;
+          return (await identify({ store: isolated, body, ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now })).event;
+        };
+        const original = await changedVisit('203.0.113.7');
+        const sameNetwork = await changedVisit('203.0.113.8', true);
+        assert.equal(sameNetwork.visitorId, original.visitorId, key + ' on same network');
+        const across = openStore(':memory:');
+        try {
+          const add = async (ip, changed) => {
+            const body = structuredClone(fixture);
+            if (changed) body.components[key].value = value;
+            return (await identify({ store: across, body, ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now })).event;
+          };
+          await add('203.0.113.7', false);
+          const otherNetwork = await add('198.51.100.7', true);
+          assert.equal(otherNetwork.method, 'new', key + ' on another network');
+        } finally { across.close(); }
+      } finally { isolated.close(); }
+    }
+    const screen = await visit('198.51.100.8', c => { c.screenResolution.value = [1, 2]; });
+    assert.equal(screen.method, 'fuzzy');
+  } finally { store.close(); }
+});
+
+test('wide candidate below its bar cannot hide a passing same-network candidate', async () => {
+  const store = openStore(':memory:');
+  try {
+    const visit = async (ip, change = () => {}) => {
+      const body = structuredClone(fixture);
+      change(body.components);
+      return (await identify({ store, body, ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now })).event;
+    };
+    const first = await visit('203.0.113.7', c => { c.fonts.value = ['a']; c.screenResolution.value = [100, 100]; c.plugins.value = []; });
+    const second = await visit('198.51.100.7', c => { c.fonts.value = ['b']; });
+    assert.equal(second.method, 'new');
+    const third = await visit('203.0.113.8');
+    assert.deepEqual([third.method, third.visitorId], ['fuzzy', first.visitorId]);
   } finally { store.close(); }
 });
 

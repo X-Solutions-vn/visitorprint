@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { signalsFrom, similarity, bestMatch, MIN_OVERLAP } from '../src/match.js';
+import { signalsFrom, similarity, bestMatch, MIN_OVERLAP, WIDE_GATES, THRESHOLD } from '../src/match.js';
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/edge-identify-body.json', import.meta.url), 'utf8'));
 const ja4 = 't13d1516h2_8daaf6152771_02713d6af862';
 const userAgent = fixture.botd.userAgent.value;
@@ -22,6 +22,24 @@ test('signalsFrom hashes components and ignores durations', () => {
   assert.deepEqual(signalsFrom({ components: changed, ja4, userAgent }), base);
 });
 test('similarity weighted formula and fixture mutations', () => {
+  assert.equal(THRESHOLD, 0.8);
+  assert.deepEqual(WIDE_GATES, ['timezone', 'languages']);
+  for (const key of ['webGlBasics', 'deviceMemory', 'hardwareConcurrency']) {
+    const changed = { ...base, [key]: 'changed' };
+    assert.equal(similarity(base, changed), 0, key);
+  }
+  const noMemory = { ...base };
+  delete noMemory.deviceMemory;
+  assert.ok(similarity(base, { ...noMemory, hardwareConcurrency: 'changed' }) > 0.95);
+  const noCpu = { ...base };
+  delete noCpu.hardwareConcurrency;
+  delete noCpu.deviceMemory;
+  assert.ok(similarity(noCpu, { ...base, hardwareConcurrency: 'changed' }) > 0.95);
+  assert.ok(similarity({ ...base, hardwareConcurrency: 'changed' }, noCpu) > 0.95);
+  const noWebGl = { ...base };
+  delete noWebGl.webGlBasics;
+  assert.equal(similarity(base, noWebGl), 1);
+  assert.equal(similarity(base, { ...base, timezone: 'changed' }, WIDE_GATES), 0);
   assert.equal(similarity({canvas:'x',timezone:'y'}, {canvas:'x',timezone:'z'}), 10/14);
   assert.equal(similarity({foo:'1',canvas:'x'}, {foo:'2',canvas:'x'}), 10/11);
   assert.equal(similarity({canvas:'x',fonts:'f'}, {canvas:'x'}), 1);
@@ -46,6 +64,8 @@ test('bestMatch threshold, overlap and tie order', () => {
   assert.deepEqual(bestMatch(s,[{visitorId:'a',signals:s},{visitorId:'b',signals:s}]),{visitorId:'a',score:1});
   assert.equal(bestMatch({canvas:'x',foo:'y',bar:'q'},[{visitorId:'e',signals:{canvas:'x',foo:'y',bar:'z'}}],11/12).visitorId,'e');
   assert.deepEqual(bestMatch(s,[{visitorId:'z',signals:{canvas:'no'}}]),{visitorId:null,score:0});
+  const gatedWide = { canvas: 'c', timezone: 'UTC', languages: 'en' };
+  assert.deepEqual(bestMatch(gatedWide, [{ visitorId: 'wide', signals: { ...gatedWide, timezone: 'Asia/Tokyo' } }], 0.8, WIDE_GATES), { visitorId: null, score: 0 });
 });
 test('bestMatch reads perfect candidate signals once and skips later candidates', () => {
   let firstReads = 0, secondReads = 0;

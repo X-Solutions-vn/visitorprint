@@ -224,10 +224,10 @@ The write and search calls follow Fingerprint's Server API v3:
 2. **Fuzzy match.** With no token: candidates are visitors seen in the last 30 days from the same IPv4 /24 (IPv6 /64), the same
    ASN or the same stable JA4. Each signal is hashed; similarity is the weighted share of equal signals (canvas, WebGL, audio
    and fonts weigh most; timezone, language and screen weigh little). Only signals both visits have are compared, so both must share at least 70% (by weight) of the richer visit’s signals, else a visit sending two or three guessable signals would match anyone on its /24; component names other than FingerprintJS’s own and `phoneScreen` are ignored. The best of each candidate's last 3 matching visits
-   counts. Another browser family, or a phone of another screen width, never matches. For Brave (named in its client hints;
+   counts. Another browser family, a phone of another screen width, another graphics card (WebGL), another amount of memory or, in browsers that report memory, another number of CPU cores never matches (a signal only one visit has does not count as different). A PC that switches between two graphics cards therefore gets one visitorId for each, unless it still has its stored ID. For Brave (named in its client hints;
    its User-Agent is Chrome's) the signals it randomises per session are left out: canvas, audio, plugins, CPU count and
    memory. A candidate from the same /24 needs a
-   score ≥ 0.85; one that shares only the ASN or the JA4 needs ≥ 0.95, because thousands of browsers share those (see
+   score ≥ 0.80; one that shares only the ASN or the JA4 needs ≥ 0.95 and the same time zone and languages, because thousands of browsers share those (see
    Accuracy), so those are looked up, through an index, among visits with the visitor's browser and canvas only (when both
    visits have a canvas, 0.95 needs both). On every network the newest 1,000 visits sharing all heavy signals (browser, canvas, WebGL, audio, fonts, font preferences, JA4) are read first, then the newest 1,000 of the network; the best 500 are compared. A busy network therefore neither pushes a returning visitor out nor slows the lookup (see Performance). A returning visitor whose heavy signals changed is found only among those newest 1,000 visits of its network. The best score that passes its bar reuses the old ID.
    Phones and tablets (a mobile User-Agent, or a Mac or
@@ -257,18 +257,19 @@ in an incognito window or after clearing site data. Shares of the 22,667 visits 
 
 | Candidates and bars | Same visitorId | Another browser's | New visitorId | First visits merged | visitorIds per browser |
 | --- | --- | --- | --- | --- | --- |
-| Same /24 only (no JA4), 0.85 | 71.3% | 1.5% | 27.2% | 2.5% | 4.65 |
-| Same /24, ASN or JA4, all at 0.85 | 77.6% | 9.3% | 13.0% | 12.7% | 2.91 |
-| **Same /24 at 0.85, ASN or JA4 only at 0.95 (default)** | **80.3%** | **1.7%** | 18.0% | 3.4% | 3.50 |
-| Same /24 at 0.85, ASN or JA4 only at 0.90 | 81.2% | 4.6% | 14.2% | 6.5% | 3.04 |
-| Same /24 at 0.80, ASN or JA4 only at 0.95 | 81.5% | 1.8% | 16.7% | 3.6% | 3.34 |
+| Same /24 only (no JA4), 0.80 | 72.0% | 1.5% | 26.5% | 2.7% | 4.55 |
+| Same /24, ASN or JA4, all at 0.80 | 77.5% | 9.8% | 12.6% | 14.0% | 2.85 |
+| **Same /24 at 0.80, ASN or JA4 only at 0.95 (default)** | **81.5%** | **1.8%** | 16.7% | 3.6% | 3.34 |
+| Same /24 at 0.80, ASN or JA4 only at 0.90 | 81.5% | 4.4% | 14.1% | 6.3% | 3.01 |
+| Same /24 at 0.85, ASN or JA4 only at 0.95 | 80.3% | 1.7% | 18.0% | 3.5% | 3.49 |
+| Same /24 at 0.75, ASN or JA4 only at 0.95 | 82.6% | 2.0% | 15.4% | 4.0% | 3.17 |
 
 Candidates from other networks are looked up by browser and canvas in every row, as the server does.
 "First visits merged" is the share of 2,273 first visits (or returns after 30+ days) given an existing browser's ID. For
 comparison, a hash of all signals (the visitorId of open-source FingerprintJS) stays the same for 51.8% of returning visits and
 merges 2.2% of first visits. A proxy, not production accuracy: 2016 signals (Flash fonts, no audio; 75% of rows lack WebGL),
 the timezone as a UTC offset, IPs hashed one per address, so a /24 holds only the browsers behind one address (behind a
-carrier-grade NAT it holds far more, which is why the same-network bar stays 0.85 although 0.80 did a little better here), no
+carrier-grade NAT it holds far more, which is why the same-network bar is not 0.75), no memory or CPU core count (so the table does not measure those two rules), no
 ASN, and the browser family in place of the JA4 (every user of a browser is a candidate), and few phones (38 of the 1,819
 browsers; phones match only on their own address on IPv4, their /64 on IPv6). A browser that keeps its storage keeps its ID;
 the table is the worst case.
@@ -277,7 +278,7 @@ The 0.95 bar costs returning visitors on a new network: on the Edge test fixture
 changed) scores 0.92 and a private window hiding fonts 0.93, so on another network without the stored ID they get a new
 visitorId; on the same /24 they still match. Live browsers (end-to-end tests, one PC): Edge, Firefox and WebKit each
 re-identified themselves after a timezone/locale/window change (0.88-0.93) and in private windows, and were never merged with
-each other.
+each other. Six Chrome versions on that PC (151 to 161, automated, one JA4 family): updates changed only the audio (151 to 153) and canvas (157 to 159) signals; the worst pair, 151 against 159, scores 0.84, which the 0.80 bar accepts on the same /24.
 
 Live traffic was not measured (there was none). To measure it, send the signed-in account as `linkedId` and count visitorIds
 per account (missed matches raise it, and so do people's other devices) and accounts per visitorId (wrong merges raise it, and
@@ -469,7 +470,7 @@ visitorId. Measured with two real server processes on one database, 40 pairs of 
 to each process: 40 pairs got two visitorIds before the per-prefix lock, none with it. Visits with the token of a known visitor do not take the lock.
 `test/bench.test.js` checks the benchmark's dump parser and replay on made-up rows. The benchmark itself needs the data:
 download `extension1.txt.tar.gz` and `extension2.txt.tar.gz` from the FP-Stalker repository (AGPL-3.0; the data is not copied
-here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.85] [--wide 0.95]`
+here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.8] [--wide 0.95]`
 (about 15 seconds on one PC).
 `test/client.test.js` checks the npm package through its names (`visitorprint`, `visitorprint/server`, `visitorprint/agent`): the server
 mounted under a path of a backend's own server, every client call against it with the errors it gets, sealed results with key

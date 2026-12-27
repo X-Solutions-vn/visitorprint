@@ -7,8 +7,9 @@
 // A proxy, not production accuracy: 2016 signals (Flash fonts, no audio, timezone as a UTC offset that moves with DST),
 // hashed IPs (one /24 per address), no TLS data (`--ja4 family` puts the browser family in its place: every user of a
 // browser shares a JA4, so it only widens the candidates).
-// Usage: node bench/fpstalker.mjs extension1.txt extension2.txt [--every 3] [--threshold 0.85] [--wide 0.95] [--ja4 family|none]
+// Usage: node bench/fpstalker.mjs extension1.txt extension2.txt [--every 3] [--threshold 0.8] [--wide 0.95] [--ja4 family|none]
 import { readFileSync } from 'node:fs';
+import { THRESHOLD, WIDE_THRESHOLD } from '../src/match.js';
 import { parseArgs } from 'node:util';
 import { identify } from '../src/identify.js';
 import { openStore } from '../src/store.js';
@@ -57,7 +58,7 @@ function components(r) {
   return Object.fromEntries(Object.entries(values).filter(([, value]) => value != null).map(([name, value]) => [name, { value }]));
 }
 
-export async function replay(rows, { every = 3, threshold = 0.85, wide = 0.95, ja4 = 'family' } = {}) {
+export async function replay(rows, { every = 3, threshold = THRESHOLD, wide = WIDE_THRESHOLD, ja4 = 'family' } = {}) {
   const visits = [], ips = new Map();
   for (const r of rows) {
     if (!ips.has(r.addressHttp)) ips.set(r.addressHttp, `10.${(ips.size >> 8) & 255}.${ips.size & 255}.1`);
@@ -100,7 +101,7 @@ export async function replay(rows, { every = 3, threshold = 0.85, wide = 0.95, j
 
 if (import.meta.main) {
   const { values: o, positionals: files } = parseArgs({ allowPositionals: true, options: {
-    every: { type: 'string', default: '3' }, threshold: { type: 'string', default: '0.85' }, wide: { type: 'string', default: '0.95' }, ja4: { type: 'string', default: 'family' } } });
+    every: { type: 'string', default: '3' }, threshold: { type: 'string', default: String(THRESHOLD) }, wide: { type: 'string', default: String(WIDE_THRESHOLD) }, ja4: { type: 'string', default: 'family' } } });
   const keep = ['id', 'addressHttp', 'creationDate', 'updateDate', 'endDate', 'userAgentHttp', 'orderHttp', 'canvasJSHashed', 'vendorWebGLJS', 'rendererWebGLJS',
     'fontsFlash', 'fontsFlashHashed', 'pluginsJSHashed', 'platformJS', 'timezoneJS', 'resolutionJS', 'languageHttp', 'localJS', 'sessionJS', 'cookiesJS', 'dntJS', 'adBlock'];
   const rows = [];
