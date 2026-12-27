@@ -114,7 +114,7 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
       const scopedOld = url + (url.includes('?') ? '&' : '?') + 'options=' + encodeURIComponent('-c search_path=' + legacy);
       const opened = await Promise.all([1, 2, 3].map(() => openPgStore(scopedOld)));
       try {
-        assert.deepEqual(await opened[1].visitor('A'), { firstSeen: 10, lastSeen: 20 });
+        assert.deepEqual(await opened[1].visitor('A'), { firstSeen: 10, lastSeen: 20, hardware: null, hardwareChangedAt: null });
         assert.equal(await opened[1].deviceVisitor('device-A'), 'A');
         assert.equal(await opened[1].deviceVisitor('android-A'), 'A');
         await opened[0].saveEvent({ requestId: 'o', visitorId: 'A', timestamp: 1, ip: '1.1.1.1', signals: {} });

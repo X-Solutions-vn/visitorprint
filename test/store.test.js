@@ -17,7 +17,7 @@ test('round-trip, duplicate IDs, visitors and candidates', () => {
     const events = [ev({requestId:'a1',timestamp:100,signals:{k:'old'}}),ev({requestId:'a2',timestamp:300,signals:{k:'new'}}),ev({requestId:'b',visitorId:'B',timestamp:200,ipPrefix:'other'}),ev({requestId:'c',visitorId:'C',timestamp:250,ja4:'other'}),ev({requestId:'d',visitorId:'D',timestamp:400,ipPrefix:'other',ja4:'other'}),ev({requestId:'e',visitorId:'E',timestamp:50})];
     for (const e of events) store.saveEvent(e);
     assert.deepEqual(store.getEvent('a2'), events[1]); assert.equal(store.getEvent('missing'), null);
-    assert.deepEqual(store.visitor('A'), { firstSeen: 100, lastSeen: 300 }); assert.equal(store.visitor('a'), null);
+    assert.deepEqual(store.visitor('A'), { firstSeen: 100, lastSeen: 300, hardware: null, hardwareChangedAt: null }); assert.equal(store.visitor('a'), null);
     assert.throws(() => store.saveEvent(ev({requestId:'a1',visitorId:'changed'})));
     assert.equal(store.visitor('changed'), null);
     assert.deepEqual(store.getEvent('a1'), events[0]);
@@ -300,7 +300,7 @@ test('a table from an older version gains the new columns', () => {
       const store = openStore(file);
       try {
         assert.equal(store.getEvent('o').requestId, 'o');
-        assert.deepEqual(store.visitor('A'), { firstSeen: 1, lastSeen: i ? 100 : 1 });
+        assert.deepEqual(store.visitor('A'), { firstSeen: 1, lastSeen: i ? 100 : 1, hardware: null, hardwareChangedAt: null });
         assert.equal(store.deviceVisitor('legacy'), 'A');
         assert.equal(store.deviceVisitor('missing'), null);
         assert.equal(store.visitor('new'), null);

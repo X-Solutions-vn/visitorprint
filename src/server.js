@@ -161,6 +161,12 @@ async function readJson(req, max, json) {
 // ja4plus: record JA4H and (Linux) JA4T, FoxIO License 1.1 (see src/ja4plus.js); only without a proxy, which sends its own.
 export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 600, highActivity = undefined, ja4plus = false, oldTokenSecret = null, fullUrl = false, retentionDays = 90, matchLinkedId = false } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
+  // Refused here: NaN would turn the rate limit or the retention off, and a wrong key would fail every visit.
+  for (const [name, value] of Object.entries({ trustProxy, rateLimit, highActivity, retentionDays })) {
+    if (value !== undefined && !(value >= 0)) throw new TypeError(name + ' must be a number, 0 or more');
+  }
+  if (sealKey) { try { seal({}, sealKey); } catch { throw new TypeError('sealKey must be 32 bytes, or their base64'); } }
+  if (webhook && !(URL.canParse(webhook.url) && webhook.secret)) throw new TypeError('webhook needs a valid url and a secret');
   const allow = rateLimit > 0 ? rateLimiter(rateLimit) : null;
   // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
   // so the client is that many entries from the right); true trusts the whole header (left-most entry, spoofable).
@@ -231,7 +237,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         const ja4h = ja4plus ? getJa4h(req) : null;
         const ja4t = req.socket.ja4t ?? null;
         try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ja4h, ja4t, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret, oldTokenSecret, fullUrl, highActivity, matchLinkedId, webhookDue: webhook ? Date.now() + WEBHOOK_LEASE : null }); }
-        catch (error) { if (error instanceof TypeError) { json(400, { error: 'invalid_body' }); return; } throw error; }
+        catch (error) { if (error instanceof TypeError && error.message === 'invalid body') { json(400, { error: 'invalid_body' }); return; } throw error; }
         const response = { requestId: result.event.requestId, visitorId: result.event.visitorId, visitorFound: result.event.visitorFound, confidence: result.event.confidence, token: result.visitorToken };
         if (sealKey) response.sealedResult = seal(result.event, sealKey);
         // fingerproxy only serves TLS (yet reports X-Forwarded-Proto: http for HTTP/1.1 clients); other proxies say so themselves.
@@ -311,7 +317,9 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         return;
       }
       json(404, { error: 'not_found' });
-    } catch {
+    } catch (error) {
+      // A client that left in the middle of its request is no error of the server. The query is left out: it may hold a linkedId.
+      if (req.complete || !req.destroyed) console.error(req.method + ' ' + req.url.split('?', 1)[0] + ': ' + (error?.stack ?? error));
       if (!res.headersSent) json(500, { error: 'internal' }); else res.destroy();
     }
   };
@@ -324,9 +332,10 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
     front = createNetServer(sock => {
       const ja4t = syn?.read(sock) ?? null;
       rawSockets.add(sock);
-      sock.on('close', () => rawSockets.delete(sock));
+      // The whole ClientHello within 10 s, however slowly it drips in; from then on the HTTP server's timeouts count.
+      const late = setTimeout(() => sock.destroy(), 10000);
+      sock.on('close', () => { clearTimeout(late); rawSockets.delete(sock); });
       sock.on('error', () => sock.destroy());
-      sock.setTimeout(10000, () => sock.destroy());
       let chunks = [];
       let length = 0;
       const onData = chunk => {
@@ -336,7 +345,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         if (first[0] !== 0x16 || length > 16389) { sock.destroy(); return; }
         if (length < 5 || length < 5 + first.readUInt16BE(3)) return;
         sock.removeListener('data', onData);
-        sock.setTimeout(0);
+        clearTimeout(late);
         sock.pause();
         const record = first.subarray(0, 5 + first.readUInt16BE(3));
         const rest = first.subarray(record.length);
@@ -366,6 +375,8 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         listener.listen(port, host, () => {
           listener.removeListener('error', reject);
           syn?.save(listener);
+          // The HTTP server checks headersTimeout and requestTimeout only once it listens itself; behind front it never does.
+          if (front) server.emit('listening');
           const address = listener.address();
           const displayHost = host.includes(':') ? '[' + host + ']' : host;
           resolve({ port: address.port, url: (tls ? 'https' : 'http') + '://' + displayHost + ':' + address.port });
@@ -378,6 +389,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
       if (retentionTimer) clearInterval(retentionTimer);
       for (const socket of rawSockets) socket.destroy();
       server.closeAllConnections();
+      if (front) server.close(); // stops those checks
       const listener = front ?? server;
       return new Promise(resolve => {
         if (!listener.listening) { resolve(); return; }
@@ -390,6 +402,10 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
 // The command (npx visitorprint, node src/server.js). In a function, not top-level await, so a CommonJS backend can require() this
 // module.
 async function main() {
+  const { env } = process;
+  // Half a pair would mean plain HTTP or no webhook, and FULL_URL=true would mean off, all without a word.
+  for (const [a, b] of [['TLS_KEY', 'TLS_CERT'], ['WEBHOOK_URL', 'WEBHOOK_SECRET']]) if (!env[a] !== !env[b]) throw new Error(a + ' and ' + b + ' go together');
+  for (const name of ['FINGERPROXY', 'JA4PLUS', 'FULL_URL', 'MATCH_LINKED_ID']) if (!['1', '0', '', undefined].includes(env[name])) throw new Error(name + ' must be 1 or 0');
   const tls = process.env.TLS_KEY && process.env.TLS_CERT ? { key: await readFile(process.env.TLS_KEY), cert: await readFile(process.env.TLS_CERT) } : null;
   if (!process.env.TOKEN_SECRET || !process.env.API_KEY) {
     console.error('TOKEN_SECRET and API_KEY are required');
@@ -403,8 +419,8 @@ async function main() {
   const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', ja4Header: process.env.JA4_HEADER || undefined, geo, p0f,
     rateLimit: process.env.RATE_LIMIT ? Number(process.env.RATE_LIMIT) : undefined, highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined, ja4plus: process.env.JA4PLUS === '1',
     oldTokenSecret: process.env.TOKEN_SECRET_OLD || null, fullUrl: process.env.FULL_URL === '1', retentionDays: process.env.RETENTION_DAYS ? Number(process.env.RETENTION_DAYS) : undefined, matchLinkedId: process.env.MATCH_LINKED_ID === '1' });
-  const { url } = await app.listen(Number(process.env.PORT ?? (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');
+  const { url } = await app.listen(Number(process.env.PORT || (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');
   console.log('visitorprint listening on ' + url);
 }
 
-if (import.meta.main) main();
+if (import.meta.main) main().catch(error => { console.error('visitorprint: ' + error.message); process.exit(1); });

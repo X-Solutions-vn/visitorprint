@@ -11,6 +11,8 @@ export interface Event {
   /** Unix ms before this visit; null for a new visitor. */
   firstSeenAt?: number | null;
   lastSeenAt?: number | null;
+  /** Unix ms of the last visit whose stored ID or device ID came from other hardware than the visit before; null: never. */
+  hardwareChangedAt?: number | null;
   linkedId: string | null;
   tag: Record<string, unknown> | null;
   suspect?: boolean;

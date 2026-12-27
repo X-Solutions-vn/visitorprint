@@ -56,7 +56,9 @@ fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0
 | `RETENTION_DAYS` | events older than this are deleted at start and every hour by `createServer` (option `retentionDays`), also when only its handler is mounted. Default 90; 0 keeps all events. A computer without its stored ID is recognised on its own network only as long as its events are kept |
 | `MATCH_LINKED_ID=1` | `linkedId` is the signed-in account: a visitor without its stored ID is also looked for among the account's earlier visits, on any network (see How a visitor is identified). Leave it off when `linkedId` is an order or session number. Option `matchLinkedId` of `createServer` |
 
-Until now, events were kept without this variable: upgrading deletes events older than 90 days at the first start unless `RETENTION_DAYS` is set. A visitor ID, its first and last visit, and HMACs of its device IDs are kept for a year after its last visit (longer if `RETENTION_DAYS` is), so a returning browser or app keeps its `visitorId`.
+A value the server cannot use (`RATE_LIMIT=abc`, `RETENTION_DAYS=7d`, `TLS_KEY` without `TLS_CERT`, a `SEAL_KEY` of another length) stops it at start with a message that names it; `createServer` throws a `TypeError`. A request that fails inside the server is answered `500`, and its reason goes to stderr.
+
+Until now, events were kept without this variable: upgrading deletes events older than 90 days at the first start unless `RETENTION_DAYS` is set. A visitor ID, its first and last visit, HMACs of its device IDs and hashes of its last hardware signals (see `hardwareChangedAt`) are kept for a year after its last visit (longer if `RETENTION_DAYS` is), so a returning browser or app keeps its `visitorId`.
 
 A SQLite file from an older version keeps its 4 KB pages (one Edge visit event measured 4,370 bytes per event against 3,013 with 8 KB) and still holds data deleted before the upgrade. To convert it once, stop the server, back up the file and run:
 
@@ -197,7 +199,7 @@ curl -X PUT -H "Auth-API-Key: $API_KEY" -d '{"linkedId":"order-42","tag":{"note"
 curl -X DELETE -H "Auth-API-Key: $API_KEY" https://your-site.example/visitors/<visitorId>
 ```
 
-The event holds `firstSeenAt` and `lastSeenAt` (Unix ms of the visitor’s first and latest visit before this one; null for a new visitor), `url` (without query and fragment; see `FULL_URL`), `visitorId`, `method` (`stored` | `device` | `fuzzy` | `new`), `confidence.score`, `verified`, `ip`, `ja4`, `http2`, `headerOrder`, `ja4h` and `ja4t` (with `JA4PLUS=1`),
+The event holds `firstSeenAt` and `lastSeenAt` (Unix ms of the visitor’s first and latest visit before this one; null for a new visitor), `url` (without query and fragment; see `FULL_URL`), `visitorId`, `method` (`stored` | `device` | `fuzzy` | `new`), `confidence.score`, `verified`, `hardwareChangedAt`, `ip`, `ja4`, `http2`, `headerOrder`, `ja4h` and `ja4t` (with `JA4PLUS=1`),
 `ipInfo` (ASN, country, anonymous-IP flags, `relay`, `blocklist`), `tcp` (p0f's OS guess), `vpn`, `incognito`, `userAgent`, `bot` (BotD verdict recomputed on the server),
 `tampering` (BotD missing, UA header differs from the browser, a browser UA over a TLS client that offers no ALPN, platform
 mismatch, HTTP/2 stack of another browser than the UA claims; an iPhone showing the desktop site and iPadOS Safari send a
@@ -249,7 +251,15 @@ The write and search calls follow Fingerprint's Server API v3:
 `verified` in the event is `false` when the visit was linked to the visitor by similarity only: a fuzzy match, or a stored
 token that came from one (the token is marked, so copying someone's signals once does not become a trusted `stored` visit
 later). It is `true` for a new visitor, a device ID and an unmarked token. Tokens from before this field have no mark and
-count as verified. For anything that needs proof (skipping a login step, a payout) require `verified: true`.
+count as verified. A visit with `verified: false` ties no device ID to the visitor either (`deviceKey` and `androidKey` are `null`), else the next
+visit with that device ID alone would be verified. For anything that needs proof (skipping a login step, a payout) require `verified: true`.
+
+A token proves that the visit holds the visitor's token, not that it comes from the visitor's machine: whoever copies the cookie is `stored` and verified.
+`hardwareChangedAt` (Unix ms, `null`: never) tells when a verified visit last came from other hardware than the one before: another platform, amount of
+memory, number of CPU cores (in browsers that report memory) or graphics card. A second graphics card of another kind (integrated, discrete) and software
+rendering do not count. The visitorId stays. It is a time, not a flag of one visit, because the later visits from the new machine look normal again: ask for
+the password when it is newer than the last login. More memory or a disk moved to another PC set it as well; a token copied to a machine of the same
+model, or sent with copied signals or none, does not. It adds nothing to the suspect score.
 
 Phones held upright also send `phoneScreen`: viewport width in CSS px times zoom, and the pixel ratio. FingerprintJS leaves the
 screen size out on Safari 17+, and iOS Private tabs report a fake screen (an iPhone 17 Pro as 414×896) but keep the real

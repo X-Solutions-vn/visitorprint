@@ -559,3 +559,71 @@ test('apps: a device ID finds the visitor after a reinstall, and units of one mo
     assert.equal((await app({ idfv }, { t: 7 })).event.method, 'new', 'a deleted visitor is not found by its device');
   } finally { store.close(); }
 });
+
+test('a token from a fuzzy match ties no device ID to the visitor', async () => {
+  const store = openStore(':memory:');
+  try {
+    const run = (body, ip, t) => identify({ store, body, ip, userAgent: fixture.botd.userAgent.value, tokenSecret: secret, now: now + t });
+    const device = { mediaDrmId: 'deadbeef12345678', androidId: 'feedface12345678' };
+    const owner = await run(structuredClone(fixture), '203.0.113.7', 0);
+    const copy = await run(structuredClone(fixture), '203.0.113.7', 1);
+    assert.deepEqual([copy.event.method, copy.event.verified], ['fuzzy', false]);
+    const bind = await run({ components: {}, device, stored: [copy.visitorToken] }, '198.51.100.7', 2);
+    assert.deepEqual([bind.event.visitorId, bind.event.verified, bind.event.deviceKey, bind.event.androidKey], [owner.event.visitorId, false, null, null]);
+    const alone = await run({ components: {}, device }, '198.51.100.7', 3);
+    assert.equal(alone.event.method, 'new');
+    assert.notEqual(alone.event.visitorId, owner.event.visitorId);
+    // A trusted token still ties it.
+    await run({ components: {}, device: { idfv: 'cafebabe12345678' }, stored: [owner.visitorToken] }, '198.51.100.7', 4);
+    const back = await run({ components: {}, device: { idfv: 'cafebabe12345678' } }, '198.51.100.7', 5);
+    assert.deepEqual([back.event.method, back.event.visitorId, back.event.verified], ['device', owner.event.visitorId, true]);
+  } finally { store.close(); }
+});
+
+test('hardwareChangedAt: a stored ID arriving from another machine', async () => {
+  const gpu = text => ({ webGlBasics: { ...fixture.components.webGlBasics.value, rendererUnmasked: text } });
+  const otherGpu = gpu('ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 (0x00002786) Direct3D11 vs_5_0 ps_5_0, D3D11)');
+  const cases = [
+    ['nothing changed', {}, false],
+    ['more memory', { deviceMemory: 2 }, true],
+    ['other CPU cores', { hardwareConcurrency: 2 }, true],
+    ['other platform', { platform: 'MacIntel' }, true],
+    ['other card', otherGpu, true],
+    ['the processor graphics of the same PC', gpu('ANGLE (Intel, Intel(R) UHD Graphics 770 (0x00004680) Direct3D11 vs_5_0 ps_5_0, D3D11)'), false],
+    ['software rendering', gpu('ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)'), false],
+    ['CPU cores without memory (Firefox)', { deviceMemory: undefined, hardwareConcurrency: 2 }, false],
+    ['update, monitor, trip and fonts', { canvas: 'n', audio: 1, screenResolution: [1, 2], timezone: 'Asia/Tokyo', languages: [['ja']], fonts: ['x'] }, false],
+    ['an app sending no signals', null, false],
+  ];
+  for (const [name, change, changed] of cases) {
+    const store = openStore(':memory:');
+    try {
+      const run = (values, t, cookieToken = null) => {
+        const components = values ? structuredClone(fixture.components) : {};
+        for (const [key, value] of Object.entries(values ?? {})) if (value === undefined) delete components[key]; else components[key] = { value };
+        return identify({ store, body: { ...fixture, components }, ip: '203.0.113.7', userAgent: fixture.botd.userAgent.value, cookieToken, tokenSecret: secret, now: now + t });
+      };
+      const first = await run({}, 0);
+      assert.equal(first.event.hardwareChangedAt, null, name);
+      const second = await run(change, 1, first.visitorToken);
+      assert.deepEqual([second.event.visitorId, second.event.verified, second.event.hardwareChangedAt], [first.event.visitorId, true, changed ? now + 1 : null], name);
+      // The next visits from that machine still tell when it happened.
+      assert.equal((await run(change, 2, first.visitorToken)).event.hardwareChangedAt, changed ? now + 1 : null, name);
+      if (changed) assert.equal((await run({}, 3, first.visitorToken)).event.hardwareChangedAt, now + 3, name + ', and back');
+    } finally { store.close(); }
+  }
+});
+
+test('hardwareChangedAt: a fuzzy visit neither sets it nor becomes the hardware to compare with', async () => {
+  const store = openStore(':memory:');
+  try {
+    const run = (cores, t, cookieToken = null) => {
+      const body = structuredClone(fixture); delete body.components.deviceMemory; body.components.platform.value = cores;
+      return identify({ store, body, ip: '203.0.113.7', userAgent: fixture.botd.userAgent.value, cookieToken, tokenSecret: secret, now: now + t });
+    };
+    const owner = await run('Win32', 0);
+    const alike = await run('Win64', 1);
+    assert.deepEqual([alike.event.method, alike.event.visitorId, alike.event.hardwareChangedAt], ['fuzzy', owner.event.visitorId, null]);
+    assert.equal((await run('Win32', 2, owner.visitorToken)).event.hardwareChangedAt, null);
+  } finally { store.close(); }
+});

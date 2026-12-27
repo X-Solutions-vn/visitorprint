@@ -2,6 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { connect as tlsConnect } from 'node:tls';
 import { request, createServer as createHttpServer } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { connect } from 'node:net';
@@ -384,4 +389,66 @@ test('static files: brotli or gzip as accepted, an ETag, and 304 for a returning
   assert.equal((await call(url + '/fp.esm.js', { headers: { 'if-none-match': plain.headers.etag } })).status, 304);
   assert.equal((await call(url + '/fp.esm.js', { headers: { 'if-none-match': '"old"' } })).status, 200);
   assert.equal((await call(url + '/agent.js', { headers: { 'if-none-match': plain.headers.etag } })).status, 200, 'another file, another ETag');
+});
+
+test('options that would silently turn a protection off are refused', async () => {
+  const store = openStore(':memory:');
+  try {
+    const options = { store, tokenSecret: secret, apiKey };
+    for (const bad of [{ rateLimit: NaN }, { rateLimit: -1 }, { retentionDays: NaN }, { highActivity: NaN }, { trustProxy: NaN }, { sealKey: 'abc' }, { webhook: { url: 'nowhere', secret: 's' } }, { webhook: { url: 'http://127.0.0.1/' } }]) {
+      assert.throws(() => createServer({ ...options, ...bad }), TypeError, JSON.stringify(bad));
+    }
+    await createServer({ ...options, rateLimit: 0, retentionDays: 0, highActivity: 0, trustProxy: true, sealKey }).close();
+  } finally { store.close(); }
+});
+
+test('the command stops with a message on a wrong environment', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'visitorprint-env-'));
+  try {
+    for (const [name, env] of [['TLS_CERT', { TLS_KEY: 'key.pem' }], ['WEBHOOK_SECRET', { WEBHOOK_URL: 'http://127.0.0.1/' }], ['FULL_URL', { FULL_URL: 'true' }], ['rateLimit', { RATE_LIMIT: 'abc' }], ['retentionDays', { RETENTION_DAYS: '7d' }], ['sealKey', { SEAL_KEY: 'abc' }]]) {
+      const run = spawnSync(process.execPath, [fileURLToPath(new URL('../src/server.js', import.meta.url))], { cwd: dir, env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOST: '127.0.0.1', PORT: '0', TOKEN_SECRET: 's', API_KEY: 'k', ...env }, encoding: 'utf8', timeout: 10000 });
+      assert.equal(run.status, 1, name + ': ' + run.stdout + run.stderr);
+      assert.match(run.stderr, new RegExp('^visitorprint: .*' + name, 'm'));
+    }
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a server error is logged with its reason, a client that leaves is not', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey });
+  const log = t.mock.method(console, 'error', () => {});
+  try {
+    const { port, url } = await app.listen();
+    const socket = connect(port, '127.0.0.1');
+    await once(socket, 'connect');
+    const seen = once(app.server, 'request');
+    socket.write('POST /identify HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{');
+    const [req] = await seen;
+    socket.destroy();
+    await new Promise(resolve => req.on('error', () => {}).on('close', resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(log.mock.callCount(), 0);
+    const data = JSON.stringify({ components: {} });
+    for (const error of [new Error('database or disk is full'), new TypeError('a bug')]) {
+      store.saveEvent = () => { throw error; };
+      const answer = await call(url + '/identify?email=a%40b.example', { method: 'POST', data });
+      assert.deepEqual([answer.status, answer.body], [500, '{"error":"internal"}']);
+      const line = log.mock.calls.at(-1).arguments.join(' ');
+      assert.ok(line.startsWith('POST /identify: ') && line.includes(error.message) && !line.includes('email'), line);
+    }
+    assert.equal(log.mock.callCount(), 2);
+  } finally { await app.close(); store.close(); }
+});
+
+test('TLS: a connection that never finishes its request is closed', { timeout: 20000 }, async () => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, tls: { key, cert } });
+  Object.assign(app.server, { headersTimeout: 300, requestTimeout: 300, connectionsCheckingInterval: 100 });
+  try {
+    const { port } = await app.listen();
+    const hello = readFileSync(new URL('./fixtures/edge-hello.bin', import.meta.url));
+    const raw = connect(port, '127.0.0.1', () => raw.write(hello));
+    const half = tlsConnect({ port, host: '127.0.0.1', ca: cert, servername: 'localhost' }, () => half.write('POST /identify HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{'));
+    await Promise.all([raw, half].map(socket => { socket.on('error', () => {}); socket.resume(); return new Promise(resolve => socket.on('close', resolve)); }));
+  } finally { await app.close(); store.close(); }
 });

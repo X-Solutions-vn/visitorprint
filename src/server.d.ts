@@ -38,6 +38,8 @@ export interface ServerOptions {
   fullUrl?: boolean;
   /** Event retention in days; 0 keeps all events. */
   retentionDays?: number;
+  /** linkedId is the signed-in account: also look for a visitor among its earlier visits. */
+  matchLinkedId?: boolean;
 }
 
 export interface VisitorPrintServer {

@@ -82,6 +82,16 @@ export function matchKeys(signals) {
   return { wideKey: key(['uaFamily', 'canvas']), heavyKey: key(HEAVY) };
 }
 const differs = (a, b, key) => a[key] !== undefined && b[key] !== undefined && a[key] !== b[key];
+// The parts of a machine that a browser update, a trip or a new monitor leaves alone. The store keeps the visitor's last ones, so that a
+// stored ID arriving from another machine shows (event.hardwareChangedAt).
+export function hardwareOf(signals) {
+  const parts = Object.fromEntries(['platform', 'deviceMemory', 'hardwareConcurrency', 'gpu', 'gpuKind'].filter(key => signals?.[key] !== undefined).map(key => [key, signals[key]]));
+  return Object.keys(parts).length ? parts : null;
+}
+// As in similarity(): cores count only next to memory, and a PC may switch between a card and its processor's graphics.
+export const otherHardware = (a, b) => ['platform', 'deviceMemory'].some(key => differs(a, b, key)) ||
+  (a.deviceMemory !== undefined && b.deviceMemory !== undefined && differs(a, b, 'hardwareConcurrency')) ||
+  (differs(a, b, 'gpu') && !differs(a, b, 'gpuKind'));
 const GPU_SIGNALS = ['webGlBasics', 'webGlExtensions', 'canvas'];
 // One such change is a returning machine (a monitor, a trip, new fonts); several at once from another address, or all three on the same one, are another machine of the model.
 const CHANGES = [['fonts', 'fontPreferences', 'moreFonts'], ['screenResolution'], ['timezone', 'languages']];

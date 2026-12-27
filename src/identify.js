@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { detect, detectors } from '@fingerprintjs/botd';
-import { signalsFrom, bestMatch, matchKeys, WEIGHTS, THRESHOLD, WIDE_THRESHOLD, WIDE_GATES } from './match.js';
+import { signalsFrom, bestMatch, matchKeys, otherHardware, WEIGHTS, THRESHOLD, WIDE_THRESHOLD, WIDE_GATES } from './match.js';
 import { detectVpn, ipv6Groups } from './network.js';
 
 export const MIN_SIGNALS = 10;
@@ -279,6 +279,7 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     }
   }
   visitor ??= visitorId && method !== 'new' ? await store.visitor(visitorId) : null;
+  const verified = method !== 'fuzzy' && !fuzzyToken;
   const bot = detectBot(body.botd);
   const counts = await velocity(store, { visitorId, ip, country: ipInfo?.country ?? null, linkedId }, now);
   const daily = counts.events.intervals['24h'] ?? VELOCITY_LIMIT + 1;
@@ -288,10 +289,13 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     visitorFound: method !== 'new',
     method,
     confidence: { score: Math.round(score * 1000) / 1000 },
-    verified: method !== 'fuzzy' && !fuzzyToken,
+    verified,
     timestamp: now,
     firstSeenAt: method === 'new' ? null : visitor?.firstSeen ?? null,
     lastSeenAt: method === 'new' ? null : visitor?.lastSeen ?? null,
+    // When a visit with proof of the visitor (its token or device ID) last came from other hardware than the one before: a copied token, or
+    // a changed machine. A time, not a flag of one visit: the thief's next visits show it too.
+    hardwareChangedAt: verified && visitor?.hardware && otherHardware(signals, visitor.hardware) ? now : visitor?.hardwareChangedAt ?? null,
     ip: ip ?? null,
     ipPrefix: prefix,
     ja4: ja4 ?? null,
@@ -304,8 +308,9 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     vpn: detectVpn(ipInfo, body.components.timezone?.value, now, userAgent, tcp),
     incognito: typeof body.incognito === 'boolean' ? body.incognito : null,
     userAgent: userAgent ?? null,
-    deviceKey: device,
-    androidKey: android,
+    // Only a verified visit ties a device ID to its visitor: with a token from a fuzzy match, the next visit with that ID alone would be verified.
+    deviceKey: verified ? device : null,
+    androidKey: verified ? android : null,
     // Queries and fragments carry reset and login tokens and e-mail addresses.
     url: typeof body.url === 'string' ? (fullUrl ? body.url : body.url.split(/[?#]/, 1)[0]).slice(0, 2048) : null,
     linkedId,
@@ -321,5 +326,5 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
   };
   event.suspectScore = { result: suspectScore(event) };
   const saved = await store.saveEvent(event, webhookDue);
-  return { event, visitorToken: signToken(visitorId + (event.verified ? '' : FUZZY_MARK), tokenSecret), committed: saved?.committed };
+  return { event, visitorToken: signToken(visitorId + (verified ? '' : FUZZY_MARK), tokenSecret), committed: saved?.committed };
 }

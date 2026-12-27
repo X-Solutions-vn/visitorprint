@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { hash } from 'node:crypto';
 import pg from 'pg';
 import { ja4Stable } from './ja4.js';
-import { matchKeys } from './match.js';
+import { matchKeys, hardwareOf } from './match.js';
 
 // Three tables and one set of queries for SQLite (the default: one file, synchronous calls) and Postgres (several server
 // processes can share it; its calls return promises, which identify() and the server await). Written with $n placeholders;
@@ -12,9 +12,10 @@ import { matchKeys } from './match.js';
 // A pending delivery lives with its event: one INSERT saves both, and deleting a visitor deletes it too. webhook_due is the
 // next send time in ms (NULL means none); webhook_tries is attempts so far (NULL means zero).
 const TABLE = id => `CREATE TABLE IF NOT EXISTS events (id ${id}, request_id TEXT NOT NULL UNIQUE, visitor_id TEXT NOT NULL, ts BIGINT NOT NULL, ip_prefix TEXT, ja4 TEXT, asn BIGINT, data TEXT NOT NULL);`;
-// A token or device ID must still name its visitor after events are purged; these tables hold no IP, URL or signals.
+// A token or device ID must still name its visitor after events are purged; these tables hold no IP or URL.
+// hardware: hashes of the visitor's last hardware signals (hardwareOf), hardware_changed: see event.hardwareChangedAt.
 // devices holds both key kinds: the kind is inside the HMAC, so they cannot collide.
-const VISITORS = 'CREATE TABLE IF NOT EXISTS visitors (visitor_id TEXT PRIMARY KEY, first_seen BIGINT NOT NULL, last_seen BIGINT NOT NULL);';
+const VISITORS = 'CREATE TABLE IF NOT EXISTS visitors (visitor_id TEXT PRIMARY KEY, first_seen BIGINT NOT NULL, last_seen BIGINT NOT NULL, hardware TEXT, hardware_changed BIGINT);';
 const DEVICES = 'CREATE TABLE IF NOT EXISTS devices (device_key TEXT PRIMARY KEY, visitor_id TEXT NOT NULL, last_seen BIGINT NOT NULL); CREATE INDEX IF NOT EXISTS devices_visitor_id ON devices (visitor_id);';
 const PURGE_BATCH = 50;
 const CANDIDATE_SCAN = 1000;
@@ -47,7 +48,8 @@ const cacheSignals = (cache, id, visitorId, { signals, ip = null }) => {
   if (cache.size > SIGNAL_CACHE) cache.delete(cache.keys().next().value);
 };
 const COLUMNS = ['wide_key TEXT', 'heavy_key TEXT', 'ip TEXT', 'linked_id TEXT', 'country TEXT', 'device_key TEXT', 'android_key TEXT', 'webhook_due BIGINT', 'webhook_tries INTEGER'];
-const addColumns = (have, ifNotExists = '') => COLUMNS.filter(column => !have.includes(column.split(' ')[0])).map(column => `ALTER TABLE events ADD COLUMN ${ifNotExists}${column};`).join('');
+const VISITOR_COLUMNS = ['hardware TEXT', 'hardware_changed BIGINT'];
+const addColumns = (have, ifNotExists = '', table = 'events', columns = COLUMNS) => columns.filter(column => !have.includes(column.split(' ')[0])).map(column => `ALTER TABLE ${table} ADD COLUMN ${ifNotExists}${column};`).join('');
 const INDEXES = 'CREATE INDEX IF NOT EXISTS events_by_visitor ON events (visitor_id, ts, ip, country, linked_id);' +
   'CREATE INDEX IF NOT EXISTS events_by_linked ON events (linked_id, ts, ip, visitor_id) WHERE linked_id IS NOT NULL;' +
   'CREATE INDEX IF NOT EXISTS events_by_ip ON events (ip, ts, visitor_id, heavy_key);' +
@@ -101,14 +103,15 @@ const rankCandidates = (rows, perVisitor, limit) => {
     .sort((a, b) => best.get(b[0]) - best.get(a[0]) || b[2] - a[2] || b[1] - a[1]).slice(0, limit);
 };
 
+const UPDATE_VISITOR = 'ON CONFLICT (visitor_id) DO UPDATE SET last_seen = excluded.last_seen, hardware = COALESCE(excluded.hardware, visitors.hardware), hardware_changed = COALESCE(excluded.hardware_changed, visitors.hardware_changed) WHERE excluded.last_seen > visitors.last_seen';
 const SQL = {
   insert: 'INSERT INTO events (request_id, visitor_id, ts, ip_prefix, ja4, asn, wide_key, heavy_key, ip, linked_id, country, device_key, android_key, data, webhook_due) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)',
   dueWebhooks: 'UPDATE events SET webhook_due = $2 WHERE webhook_due <= $1 AND id IN (SELECT id FROM events WHERE webhook_due <= $1 ORDER BY webhook_due, id LIMIT $3) RETURNING data, webhook_tries',
   setWebhook: 'UPDATE events SET webhook_due = $2, webhook_tries = COALESCE(webhook_tries, 0) + 1 WHERE request_id = $1',
   event: 'SELECT data FROM events WHERE request_id = $1',
-  upsertVisitor: 'INSERT INTO visitors (visitor_id, first_seen, last_seen) VALUES ($1, $2, $2) ON CONFLICT (visitor_id) DO UPDATE SET last_seen = excluded.last_seen WHERE excluded.last_seen > visitors.last_seen',
+  upsertVisitor: 'INSERT INTO visitors (visitor_id, first_seen, last_seen, hardware, hardware_changed) VALUES ($1, $2, $2, $3, $4) ' + UPDATE_VISITOR,
   upsertDevice: 'INSERT INTO devices (device_key, visitor_id, last_seen) VALUES ($1, $2, $3) ON CONFLICT (device_key) DO UPDATE SET visitor_id = excluded.visitor_id, last_seen = excluded.last_seen WHERE excluded.last_seen >= devices.last_seen',
-  visitor: 'SELECT first_seen, last_seen FROM visitors WHERE visitor_id = $1',
+  visitor: 'SELECT first_seen, last_seen, hardware, hardware_changed FROM visitors WHERE visitor_id = $1',
   device: 'SELECT visitor_id FROM devices WHERE device_key = $1',
   visits: 'SELECT data FROM events WHERE visitor_id = $1 ORDER BY ts DESC, id DESC LIMIT $2',
   update: 'UPDATE events SET linked_id = $2, data = $3 WHERE request_id = $1',
@@ -121,10 +124,11 @@ const SQL = {
 };
 // Postgres takes lists, one statement answers or saves many visits in order given; rows are written in key order so two statements cannot wait for each other. Do not prepare these statements: measured half as fast.
 const PG_COLUMNS = { request_id: 'text', visitor_id: 'text', ts: 'bigint', ip_prefix: 'text', ja4: 'text', asn: 'bigint', wide_key: 'text', heavy_key: 'text', ip: 'text', linked_id: 'text', country: 'text', device_key: 'text', android_key: 'text', data: 'text', webhook_due: 'bigint' };
+const PG_SAVE_COLUMNS = { ...PG_COLUMNS, hardware: 'text', hardware_changed: 'bigint' };
 const pgLists = columns => `unnest(${Object.values(columns).map((type, i) => `$${i + 1}::${type}[]`).join(', ')}) WITH ORDINALITY i(${Object.keys(columns).join(', ')}, n)`;
 const turned = (rows, columns) => Object.keys(columns).map((_, i) => rows.map(row => row[i]));
-const PG_SAVE = `WITH i AS (SELECT * FROM ${pgLists(PG_COLUMNS)}), e AS (INSERT INTO events (${Object.keys(PG_COLUMNS).join(', ')}) SELECT ${Object.keys(PG_COLUMNS).join(', ')} FROM i ORDER BY n), ` +
-  'v AS (INSERT INTO visitors (visitor_id, first_seen, last_seen) SELECT visitor_id, MIN(ts), MAX(ts) FROM i GROUP BY visitor_id ORDER BY visitor_id ON CONFLICT (visitor_id) DO UPDATE SET last_seen = excluded.last_seen WHERE excluded.last_seen > visitors.last_seen) ' +
+const PG_SAVE = `WITH i AS (SELECT * FROM ${pgLists(PG_SAVE_COLUMNS)}), e AS (INSERT INTO events (${Object.keys(PG_COLUMNS).join(', ')}) SELECT ${Object.keys(PG_COLUMNS).join(', ')} FROM i ORDER BY n), ` +
+  'v AS (INSERT INTO visitors (visitor_id, first_seen, last_seen, hardware, hardware_changed) SELECT visitor_id, MIN(ts), MAX(ts), (ARRAY_AGG(hardware ORDER BY ts DESC, n DESC) FILTER (WHERE hardware IS NOT NULL))[1], MAX(hardware_changed) FROM i GROUP BY visitor_id ORDER BY visitor_id ' + UPDATE_VISITOR + ') ' +
   'INSERT INTO devices (device_key, visitor_id, last_seen) SELECT DISTINCT ON (k) k, visitor_id, ts FROM (SELECT device_key k, visitor_id, ts, n FROM i UNION ALL SELECT android_key, visitor_id, ts, n FROM i) d WHERE k IS NOT NULL ORDER BY k, ts DESC, n DESC ' +
   'ON CONFLICT (device_key) DO UPDATE SET visitor_id = excluded.visitor_id, last_seen = excluded.last_seen WHERE excluded.last_seen >= devices.last_seen';
 
@@ -198,6 +202,9 @@ const eventRow = (e, repeat) => {
   const { wideKey, heavyKey } = repeat ? { wideKey: null, heavyKey: null } : matchKeys(e.signals);
   return [e.requestId, e.visitorId, e.timestamp, repeat ? null : e.ipPrefix ?? null, ja4Stable(e.ja4 ?? null), e.ipInfo?.asn ?? null, wideKey, heavyKey, column(e.ip), column(e.linkedId), column(e.ipInfo?.country), column(e.deviceKey), column(e.androidKey), JSON.stringify(e)];
 };
+// An unverified visit does not say what the visitor's machine is.
+const visitorRow = e => { const hardware = e.verified ? hardwareOf(e.signals) : null; return [hardware && JSON.stringify(hardware), e.hardwareChangedAt ?? null]; };
+const toVisitor = row => ({ firstSeen: Number(row.first_seen), lastSeen: Number(row.last_seen), hardware: row.hardware ? JSON.parse(row.hardware) : null, hardwareChangedAt: row.hardware_changed === null ? null : Number(row.hardware_changed) });
 const dueRows = rows => rows.map(row => ({ event: JSON.parse(row.data), tries: Number(row.webhook_tries ?? 0) }));
 const toEvent = rows => rows.length ? JSON.parse(rows[0].data) : null;
 const toEvents = rows => rows.map(row => JSON.parse(row.data));
@@ -278,6 +285,7 @@ export function openStore(file) {
   atomic(() => {
     db.exec(TABLE('INTEGER PRIMARY KEY'));
     db.exec(addColumns(db.prepare('PRAGMA table_info(events)').all().map(column => column.name)) + VISITORS + DEVICES + INDEXES);
+    db.exec(addColumns(db.prepare('PRAGMA table_info(visitors)').all().map(column => column.name), '', 'visitors', VISITOR_COLUMNS));
     if (legacy) {
       db.exec('INSERT INTO visitors (visitor_id, first_seen, last_seen) SELECT visitor_id, MIN(ts), MAX(ts) FROM events WHERE true GROUP BY visitor_id ON CONFLICT DO NOTHING');
       db.exec(`INSERT INTO devices (device_key, visitor_id, last_seen) SELECT device_key, visitor_id, ts FROM (SELECT device_key, visitor_id, ts, ROW_NUMBER() OVER (PARTITION BY device_key ORDER BY ts DESC, id DESC) rn FROM (SELECT device_key, visitor_id, ts, id FROM events WHERE device_key IS NOT NULL UNION ALL SELECT android_key, visitor_id, ts, id FROM events WHERE android_key IS NOT NULL)) WHERE rn = 1 AND true ON CONFLICT DO NOTHING`);
@@ -313,7 +321,7 @@ export function openStore(file) {
       try {
         db.exec('SAVEPOINT save');
         q.insert.run(...eventRow(e, repeat.is(e)), webhookDue);
-        q.upsertVisitor.run(e.visitorId, e.timestamp);
+        q.upsertVisitor.run(e.visitorId, e.timestamp, ...visitorRow(e));
         for (const key of new Set([column(e.deviceKey), column(e.androidKey)].filter(value => value !== null))) q.upsertDevice.run(key, e.visitorId, e.timestamp);
         db.exec('RELEASE save');
       } catch (error) {
@@ -327,7 +335,7 @@ export function openStore(file) {
     dueWebhooks(now, lease, limit) { return write(() => dueRows(q.dueWebhooks.all(now, lease, limit))); },
     setWebhook(requestId, due) { write(() => q.setWebhook.run(requestId, due)); },
     getEvent(requestId) { return toEvent(q.event.all(requestId)); },
-    visitor(visitorId) { const row = q.visitor.get(visitorId); return row ? { firstSeen: Number(row.first_seen), lastSeen: Number(row.last_seen) } : null; },
+    visitor(visitorId) { const row = q.visitor.get(visitorId); return row ? toVisitor(row) : null; },
     deviceVisitor(key) { return q.device.get(key)?.visitor_id ?? null; },
     candidates(o) {
       const query = candidateQuery(o);
@@ -378,13 +386,13 @@ export async function openPgStore(url) {
     const q = async (sql, values) => (await db.query(sql, values)).rows;
     return {
       async saveEvent(list) {
-        try { await q(PG_SAVE, turned(list.map(([e, webhookDue]) => [...eventRow(e, repeat.is(e)), webhookDue]), PG_COLUMNS)); }
+        try { await q(PG_SAVE, turned(list.map(([e, webhookDue]) => [...eventRow(e, repeat.is(e)), webhookDue, ...visitorRow(e)]), PG_SAVE_COLUMNS)); }
         catch (error) { for (const [e] of list) repeat.forget(e.visitorId); throw error; }
         for (const [e] of list) saved?.push(e.visitorId);
         return list.map(() => undefined);
       },
       async visitor(ids) {
-        const found = new Map((await q('SELECT visitor_id, first_seen, last_seen FROM visitors WHERE visitor_id = ANY($1::text[])', [ids])).map(row => [row.visitor_id, { firstSeen: Number(row.first_seen), lastSeen: Number(row.last_seen) }]));
+        const found = new Map((await q('SELECT visitor_id, first_seen, last_seen, hardware, hardware_changed FROM visitors WHERE visitor_id = ANY($1::text[])', [ids])).map(row => [row.visitor_id, toVisitor(row)]));
         return ids.map(id => found.get(id) ?? null);
       },
       async velocity(list) {
@@ -431,9 +439,9 @@ export async function openPgStore(url) {
   // Processes starting together would race to create the table. The lock is held until this multi-statement query, one
   // implicit transaction, ends. Columns are added only when missing: ALTER TABLE waits for every query on the table.
   const have = (await pool.query("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'events'")).rows.map(row => row.column_name);
-  const hasVisitors = (await pool.query("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'visitors'")).rowCount > 0;
-  const backfill = hasVisitors ? '' : `INSERT INTO visitors (visitor_id, first_seen, last_seen) SELECT visitor_id, MIN(ts), MAX(ts) FROM events GROUP BY visitor_id ON CONFLICT DO NOTHING; INSERT INTO devices (device_key, visitor_id, last_seen) SELECT device_key, visitor_id, ts FROM (SELECT device_key, visitor_id, ts, ROW_NUMBER() OVER (PARTITION BY device_key ORDER BY ts DESC, id DESC) rn FROM (SELECT device_key, visitor_id, ts, id FROM events WHERE device_key IS NOT NULL UNION ALL SELECT android_key, visitor_id, ts, id FROM events WHERE android_key IS NOT NULL)) ranked WHERE rn = 1 ON CONFLICT DO NOTHING;`;
-  await pool.query({ text: 'SELECT pg_advisory_xact_lock(4206950124);' + TABLE('BIGSERIAL PRIMARY KEY') + addColumns(have, 'IF NOT EXISTS ') + VISITORS + DEVICES + INDEXES + backfill, query_timeout: 600000 });
+  const haveVisitor = (await pool.query("SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'visitors'")).rows.map(row => row.column_name);
+  const backfill = haveVisitor.length ? '' : `INSERT INTO visitors (visitor_id, first_seen, last_seen) SELECT visitor_id, MIN(ts), MAX(ts) FROM events GROUP BY visitor_id ON CONFLICT DO NOTHING; INSERT INTO devices (device_key, visitor_id, last_seen) SELECT device_key, visitor_id, ts FROM (SELECT device_key, visitor_id, ts, ROW_NUMBER() OVER (PARTITION BY device_key ORDER BY ts DESC, id DESC) rn FROM (SELECT device_key, visitor_id, ts, id FROM events WHERE device_key IS NOT NULL UNION ALL SELECT android_key, visitor_id, ts, id FROM events WHERE android_key IS NOT NULL)) ranked WHERE rn = 1 ON CONFLICT DO NOTHING;`;
+  await pool.query({ text: 'SELECT pg_advisory_xact_lock(4206950124);' + TABLE('BIGSERIAL PRIMARY KEY') + addColumns(have, 'IF NOT EXISTS ') + VISITORS + addColumns(haveVisitor, 'IF NOT EXISTS ', 'visitors', VISITOR_COLUMNS) + DEVICES + INDEXES + backfill, query_timeout: 600000 });
   const poolLists = lists(pool);
   const saveBatch = batched(list => poolLists.saveEvent(list));
   const visitorBatch = batched(ids => poolLists.visitor(ids));
