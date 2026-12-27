@@ -135,6 +135,27 @@ test('bestMatch reads perfect candidate signals once and skips later candidates'
   assert.deepEqual([firstReads, secondReads], [1, 0]);
 });
 
+test('an emulated phone sends no signals of the phone', () => {
+  const ua = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36';
+  const components = platform => ({ ...structuredClone(fixture.components), platform: { value: platform }, userAgentData: { value: { platform: 'Android', platformVersion: '13' } }, touchSupport: { value: { maxTouchPoints: 1 } }, phoneScreen: { value: [412, 2.625] }, moreFonts: { value: [] } });
+  const windows = signalsFrom({ components: components('Win32'), userAgent: ua });
+  for (const name of ['uaFamily', 'userAgentData', 'osMajor', 'screenResolution', 'screenFrame', 'touchSupport', 'phoneScreen', 'moreFonts']) assert.equal(name in windows, false, name);
+  assert.ok(windows.canvas);
+  for (const platform of ['Linux armv81', 'Linux x86_64']) { const signals = signalsFrom({ components: components(platform), userAgent: ua }); assert.ok(signals.uaFamily); assert.ok(signals.phoneScreen); }
+  const mac = signalsFrom({ components: components('MacIntel'), userAgent: ua });
+  assert.equal('uaFamily' in mac, false);
+  const macWithoutHints = signalsFrom({ components: { ...components('MacIntel'), userAgentData: undefined }, userAgent: ua });
+  assert.ok(macWithoutHints.uaFamily);
+  assert.ok(macWithoutHints.phoneScreen);
+  const iphoneUA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1';
+  const iphoneWindows = signalsFrom({ components: components('Win32'), userAgent: iphoneUA });
+  assert.equal('uaFamily' in iphoneWindows, false);
+  assert.equal('phoneScreen' in iphoneWindows, false);
+  const iphoneNative = signalsFrom({ components: { ...components('iPhone'), userAgentData: undefined }, userAgent: iphoneUA });
+  assert.ok(iphoneNative.uaFamily);
+  assert.ok(iphoneNative.phoneScreen);
+});
+
 test('Brave: the signals it randomises per session are left out, and it is told apart from Chrome', () => {
   const brave = (seed, brands = ['Brave']) => {
     const c = structuredClone(fixture.components);

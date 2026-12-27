@@ -53,7 +53,8 @@ fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0
 | `DB_FILE`, `PORT`, `HOST` | defaults `visitorprint.db` (SQLite, one process), 8443/8080, `0.0.0.0`. SQLite runs in WAL mode: keep the file on a local disk, and back it up with its -wal file or with sqlite3 .backup |
 | `RATE_LIMIT` | identify calls per minute per client IP (an IPv6 /64 counts as one); past it `429` with `retry-after: 60`. Default 600; 0: no limit. Behind a proxy set `TRUST_PROXY`, else all visitors count as one address |
 | `HIGH_ACTIVITY` | more events of one visitor in 24 hours than this sets `highActivity` (default 100, at most 10,000: past that the day is not counted; 0 turns it off) |
-| `RETENTION_DAYS` | events older than this are deleted at start and every hour by `createServer` (option `retentionDays`), also when only its handler is mounted. Default 90; 0 keeps all events |
+| `RETENTION_DAYS` | events older than this are deleted at start and every hour by `createServer` (option `retentionDays`), also when only its handler is mounted. Default 90; 0 keeps all events. A computer without its stored ID is recognised on its own network only as long as its events are kept |
+| `MATCH_LINKED_ID=1` | `linkedId` is the signed-in account: a visitor without its stored ID is also looked for among the account's earlier visits, on any network (see How a visitor is identified). Leave it off when `linkedId` is an order or session number. Option `matchLinkedId` of `createServer` |
 
 Until now, events were kept without this variable: upgrading deletes events older than 90 days at the first start unless `RETENTION_DAYS` is set. A visitor ID, its first and last visit, and HMACs of its device IDs are kept for a year after its last visit (longer if `RETENTION_DAYS` is), so a returning browser or app keeps its `visitorId`.
 
@@ -221,12 +222,12 @@ The write and search calls follow Fingerprint's Server API v3:
 
 1. **Stored ID.** The signed token lives in an httpOnly cookie, `localStorage` and IndexedDB. Any valid copy wins (`method: stored`).
    An app without its token is found by its device ID (`method: device`, see Apps) and goes no further.
-2. **Fuzzy match.** With no token: candidates are visitors seen in the last 90 days from the same IPv4 /24 (IPv6 /64; phones 30
-   days), or in the last 30 days from the same ASN or with the same stable JA4. Each signal is hashed; similarity is the weighted share of equal signals (canvas, WebGL, audio
+2. **Fuzzy match.** With no token: candidates are visitors with stored events (`RETENTION_DAYS`, 90 days by default) from the same IPv4 /24 (IPv6 /64; phones only the
+   last 30 days), or in the last 30 days from the same ASN or with the same stable JA4. Each signal is hashed; similarity is the weighted share of equal signals (canvas, WebGL, audio
    and fonts weigh most; timezone, language and screen weigh little). Only signals both visits have are compared, so both must share at least 70% (by weight) of the richer visit’s signals, else a visit sending two or three guessable signals would match anyone on its /24; component names other than FingerprintJS’s own, `phoneScreen` and `moreFonts` are ignored. The best of each candidate's last 3 matching visits
    counts. Another browser family, a phone of another screen width, another graphics card, another amount of memory, an older version of the operating system or, in browsers that report memory, another number of CPU cores never matches (a signal only one visit has does not count as different).
    The graphics card is compared by model and chip ID, so a driver update, which changes the WebGL renderer text, is not another card. A PC that switches between its integrated and its discrete card, or falls back to software rendering, keeps its visitorId on the same IP address when it reports memory and everything outside the graphics signals (WebGL, canvas) is equal.
-   From another address of the same /24, where a colleague's PC of the same model is as likely as the visitor, another number of CPU cores never matches in any browser, and at most one of these groups may have changed: fonts, screen, time zone and languages. At equal scores the visitor last seen on the same IP address wins. A candidate last seen more than 30 days ago needs a score ≥ 0.90 on the same address and ≥ 0.95 on another. For Brave (named in its client hints;
+   From another address of the same /24, where a colleague's PC of the same model is as likely as the visitor, another number of CPU cores never matches in any browser, and at most one of these groups may have changed: fonts, screen, time zone and languages. On the same address at most two of them may. At equal scores the visitor last seen on the same IP address wins. A candidate last seen more than 30 days ago needs a score ≥ 0.90 on the same address and ≥ 0.95 on another. For Brave (named in its client hints;
    its User-Agent is Chrome's) the signals it randomises per session are left out: canvas, audio, plugins, CPU count and
    memory. A candidate from the same /24 needs a
    score ≥ 0.80; one that shares only the ASN or the JA4 needs ≥ 0.95 and the same time zone, languages, CPU core count and additional fonts (`moreFonts`), because thousands of browsers share those (see
@@ -238,6 +239,11 @@ The write and search calls follow Fingerprint's Server API v3:
    through the JA4, would merge. On IPv4 they are compared only with visits from the same address, not the whole /24; on
    IPv6, the /64 (one subscriber). This stops strangers with one model on an office or carrier /24 merging; the cost is
    that a phone without its stored ID whose address changed gets a new visitorId.
+   A computer that emulates a phone in the browser's developer tools (a phone's User-Agent, but `navigator.platform` still Windows, or a Mac in Chromium) is compared
+   without the signals that describe the emulated phone, so it keeps its visitorId.
+   With `MATCH_LINKED_ID=1` the earlier visits of the same `linkedId` are candidates too, on any network and for phones: the score needs ≥ 0.80 (≥ 0.90 after 30
+   days) and the hardware rules above still apply. An account seen on more than 10 visitors is ignored (a shared login). The browser sends `linkedId`, so such a
+   match has `verified: false`. Two devices of one model on one account get one visitorId.
 3. **New ID** otherwise, confidence = 1 − best score.
 
 `verified` in the event is `false` when the visit was linked to the visitor by similarity only: a fuzzy match, or a stored
@@ -265,12 +271,12 @@ in an incognito window or after clearing site data. Shares of the 22,667 visits 
 
 | Candidates and bars | Same visitorId | Another browser's | New visitorId | First visits merged | visitorIds per browser |
 | --- | --- | --- | --- | --- | --- |
-| Same /24 only (no JA4), 0.80 | 72.6% | 1.5% | 25.9% | 2.8% | 4.43 |
-| Same /24, ASN or JA4, all at 0.80 | 77.6% | 10.0% | 12.4% | 14.1% | 2.78 |
-| **Same /24 at 0.80, ASN or JA4 only at 0.95 (default)** | **81.9%** | **1.8%** | 16.3% | 3.7% | 3.23 |
-| Same /24 at 0.80, ASN or JA4 only at 0.90 | 81.7% | 4.5% | 13.8% | 6.5% | 2.93 |
-| Same /24 at 0.85, ASN or JA4 only at 0.95 | 80.7% | 1.7% | 17.5% | 3.6% | 3.38 |
-| Same /24 at 0.75, ASN or JA4 only at 0.95 | 83.0% | 2.0% | 15.0% | 4.0% | 3.07 |
+| Same /24 only (no JA4), 0.80 | 72.7% | 1.5% | 25.8% | 2.8% | 4.42 |
+| Same /24, ASN or JA4, all at 0.80 | 77.6% | 10.0% | 12.3% | 14.2% | 2.77 |
+| **Same /24 at 0.80, ASN or JA4 only at 0.95 (default)** | **82.0%** | **1.8%** | 16.3% | 3.7% | 3.22 |
+| Same /24 at 0.80, ASN or JA4 only at 0.90 | 81.8% | 4.5% | 13.7% | 6.5% | 2.92 |
+| Same /24 at 0.85, ASN or JA4 only at 0.95 | 80.8% | 1.7% | 17.4% | 3.6% | 3.37 |
+| Same /24 at 0.75, ASN or JA4 only at 0.95 | 83.0% | 2.0% | 15.0% | 4.1% | 3.06 |
 
 Candidates from other networks are looked up by browser and canvas in every row, as the server does.
 "First visits merged" is the share of 2,273 first visits (or returns after 30+ days) given an existing browser's ID. For
@@ -288,12 +294,14 @@ visitorId; on the same /24 they still match. Live browsers (end-to-end tests, on
 re-identified themselves after a timezone/locale/window change (0.88-0.93) and in private windows, and were never merged with
 each other. Six Chrome versions on that PC (151 to 161, automated, one JA4 family): updates changed only the audio (151 to 153) and canvas (157 to 159) signals; the worst pair, 151 against 159, scores 0.84, which the 0.80 bar accepts on the same /24.
 
-`test/cases.test.js` states for 133 situations whether a visitor without its stored ID is recognised: updates of the browser, the
+`test/cases.test.js` states for 134 situations whether a visitor without its stored ID is recognised: updates of the browser, the
 system and the graphics driver, a second graphics card, monitors, trips, VPNs, installed fonts, private windows, phones, long
-breaks, and other machines of the same model. Of these, 74 returning visitors keep their visitorId and 37 strangers get their own; the other 22
-are listed as known limits: 17 returning visitors that get a new visitorId (such as a browser update on another network, a memory upgrade, or a
-phone that moved from Wi-Fi to mobile data) and 5 pairs of strangers that share one (such as two phones of one model behind one
+breaks, and other machines of the same model. Of these, 77 returning visitors keep their visitorId and 39 strangers get their own; the other 18
+are listed as known limits: 14 returning visitors that get a new visitorId (such as a browser update on another network, a memory upgrade, or a
+phone that moved from Wi-Fi to mobile data) and 4 pairs of strangers that share one (such as two phones of one model behind one
 address). They stay because joining the first kind would join strangers with a machine of the same model, and because the second kind sends the same signals.
+With `MATCH_LINKED_ID=1` and a signed-in account 12 of the 14 keep their visitorId; the other two are changed hardware (more memory, a second graphics card
+together with a monitor).
 
 Live traffic was not measured (there was none). Once a server has visits, `node bench/live.mjs visitorprint.db` (or a
 `postgres://` URL; `--days`, `--threshold` and `--wide` try other settings) measures it: it replays the stored visits whose visitor is known for certain, because

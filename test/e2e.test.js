@@ -83,6 +83,29 @@ test('cookie cleared -> restored from localStorage; cookie + localStorage cleare
   await ctx.close();
 });
 
+test('phone emulation in the developer tools keeps the visitorId', async () => {
+  const firstContext = await browser.newContext({ ignoreHTTPSErrors: true, viewport: null });
+  const first = await visit(firstContext);
+  const emulate = async (userAgent, userAgentMetadata) => {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: null });
+    const page = await context.newPage();
+    const session = await context.newCDPSession(page);
+    await session.send('Emulation.setUserAgentOverride', { userAgent, userAgentMetadata });
+    await session.send('Emulation.setDeviceMetricsOverride', { width: 412, height: 915, deviceScaleFactor: 2.625, mobile: true, screenWidth: 412, screenHeight: 915, screenOrientation: { type: 'portraitPrimary', angle: 0 } });
+    await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+    const result = await visit(context, '/', page);
+    await context.close();
+    return result;
+  };
+  const android = await emulate('Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36', { platform: 'Android', platformVersion: '13', architecture: '', model: 'Pixel 7', mobile: true });
+  const iphone = await emulate('Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1', { platform: 'iOS', platformVersion: '18.5', architecture: '', model: 'iPhone', mobile: true });
+  for (const result of [android, iphone]) {
+    assert.equal(result.visitorId, first.visitorId);
+    assert.equal(result.ev.method, 'fuzzy');
+  }
+  await firstContext.close();
+});
+
 test('incognito-like fresh context (no storage) -> fuzzy match to the same visitor', async () => {
   const c1 = await browser.newContext({ ignoreHTTPSErrors: true });
   const a = await visit(c1); await c1.close();
@@ -149,6 +172,7 @@ test('phones alike in every signal but screen width get different visitorIds', a
   const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1';
   const phone = async width => {
     const ctx = await browser.newContext({ ignoreHTTPSErrors: true, isMobile: true, hasTouch: true, deviceScaleFactor: 3, viewport: { width, height: 874 }, userAgent: IPHONE });
+    await ctx.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' }));
     const r = await visit(ctx); await ctx.close(); return r;
   };
   const pro = await phone(402), e = await phone(390), proAgain = await phone(402);
@@ -169,6 +193,7 @@ test('two phones of one model on two networks of one carrier get two visitorIds;
   const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1';
   const seen = async (ip, phone) => {
     const ctx = await browser.newContext({ ignoreHTTPSErrors: true, extraHTTPHeaders: { 'x-forwarded-for': ip }, ...(phone && { isMobile: true, hasTouch: true, deviceScaleFactor: 3, viewport: { width: 402, height: 874 }, userAgent: IPHONE }) });
+    if (phone) await ctx.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'iPhone' }));
     try {
       const p = await ctx.newPage();
       await p.goto('https://localhost:' + port + '/');

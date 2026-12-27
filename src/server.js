@@ -157,8 +157,9 @@ async function readJson(req, max, json) {
 // A JA4 header is read only from fingerproxy or when named (ja4Header): proxies pass on headers a client sends itself
 // (through Cloudflare a client's own x-ja4 and cf-ja4 reached the server), so name only one the edge always overwrites.
 // rateLimit: high enough for an office behind one address, while one address cannot flood the store. highActivity: see identify().
+// matchLinkedId: linkedId is the signed-in account, see identify().
 // ja4plus: record JA4H and (Linux) JA4T, FoxIO License 1.1 (see src/ja4plus.js); only without a proxy, which sends its own.
-export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 600, highActivity = undefined, ja4plus = false, oldTokenSecret = null, fullUrl = false, retentionDays = 90 } = {}) {
+export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 600, highActivity = undefined, ja4plus = false, oldTokenSecret = null, fullUrl = false, retentionDays = 90, matchLinkedId = false } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
   const allow = rateLimit > 0 ? rateLimiter(rateLimit) : null;
   // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
@@ -229,7 +230,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         let result;
         const ja4h = ja4plus ? getJa4h(req) : null;
         const ja4t = req.socket.ja4t ?? null;
-        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ja4h, ja4t, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret, oldTokenSecret, fullUrl, highActivity, webhookDue: webhook ? Date.now() + WEBHOOK_LEASE : null }); }
+        try { result = await identify({ store, body, ip, userAgent: req.headers['user-agent'] ?? null, ja4, http2, headerOrder, ja4h, ja4t, ipInfo: geo ? geo(ip) : null, tcp, cookieToken, tokenSecret, oldTokenSecret, fullUrl, highActivity, matchLinkedId, webhookDue: webhook ? Date.now() + WEBHOOK_LEASE : null }); }
         catch (error) { if (error instanceof TypeError) { json(400, { error: 'invalid_body' }); return; } throw error; }
         const response = { requestId: result.event.requestId, visitorId: result.event.visitorId, visitorFound: result.event.visitorFound, confidence: result.event.confidence, token: result.visitorToken };
         if (sealKey) response.sealedResult = seal(result.event, sealKey);
@@ -401,7 +402,7 @@ async function main() {
   const p0f = process.env.P0F_SOCKET ? openP0f(process.env.P0F_SOCKET) : null;
   const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', ja4Header: process.env.JA4_HEADER || undefined, geo, p0f,
     rateLimit: process.env.RATE_LIMIT ? Number(process.env.RATE_LIMIT) : undefined, highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined, ja4plus: process.env.JA4PLUS === '1',
-    oldTokenSecret: process.env.TOKEN_SECRET_OLD || null, fullUrl: process.env.FULL_URL === '1', retentionDays: process.env.RETENTION_DAYS ? Number(process.env.RETENTION_DAYS) : undefined });
+    oldTokenSecret: process.env.TOKEN_SECRET_OLD || null, fullUrl: process.env.FULL_URL === '1', retentionDays: process.env.RETENTION_DAYS ? Number(process.env.RETENTION_DAYS) : undefined, matchLinkedId: process.env.MATCH_LINKED_ID === '1' });
   const { url } = await app.listen(Number(process.env.PORT ?? (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');
   console.log('visitorprint listening on ' + url);
 }

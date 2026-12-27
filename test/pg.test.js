@@ -61,6 +61,11 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
         const q = { ip, since: 0 };
         assert.deepEqual(await store.candidates(q), lite.candidates(q), JSON.stringify(q));
       }
+      for (const linkedId of [events[0].linkedId, events[7].linkedId, 'none']) {
+        const q = { linkedId, since: 0, perVisitor: 3 };
+        assert.deepEqual(await store.candidates(q), lite.candidates(q), JSON.stringify(q));
+      }
+      assert.equal((await store.candidates({ linkedId: events[0].linkedId, since: 0, perVisitor: 3 })).length, 1);
       for (let v = 0; v < 24; v++) {
         for (const limit of [1, 3, 50]) assert.deepEqual(await store.visits('V' + v, { limit }), lite.visits('V' + v, { limit }));
         assert.deepEqual(await store.visitor('V' + v), lite.visitor('V' + v));

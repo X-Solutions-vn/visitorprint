@@ -26,6 +26,10 @@ export const RETURN_THRESHOLD = 0.9;
 // leaving a similarity of 0.76), so they are left out for it. Its User-Agent is Chrome's; its client hints name it.
 const BRAVE_RANDOMISED = new Set(['canvas', 'audio', 'plugins', 'hardwareConcurrency', 'deviceMemory']);
 const COMPONENT_NAMES = new Set([...Object.keys(sources), 'phoneScreen', 'moreFonts']);
+// Phone emulation in the developer tools (measured on Edge 159) changes the User-Agent, client hints, screen and touch and hides moreFonts, but navigator.platform stays the PC's, which no phone sends. These signals describe the emulated phone, so they are left out.
+// Without client hints only Windows counts: Safari on a Mac is not measured.
+const EMULATED_UA = /Mobi|Android/;
+const EMULATED = ['uaFamily', 'userAgentData', 'osMajor', 'screenResolution', 'screenFrame', 'touchSupport', 'phoneScreen', 'moreFonts'];
 function h12(s) { return hash('sha256', s).slice(0, 12); }
 // The graphics card without its driver: a driver update changes the renderer text ("D3D11-31.0.15.1" to "D3D11-32.0.15.2", the Mesa and NVIDIA versions on Linux), the model and chip ID stay. kind is null when the name does not tell (Apple, phones). At most 512 characters are read, because the client chooses the text.
 export function gpuOf(basics) {
@@ -52,6 +56,7 @@ export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } =
       else if (['canvas', 'webGlExtensions'].includes(name) && typeof component?.hash === 'string' && /^[0-9a-f]{12}$/.test(component.hash)) signals[name] = component.hash;
     }
   }
+  const emulated = EMULATED_UA.test(userAgent) && (components?.userAgentData?.value ? /^(?:Win|Mac)/ : /^Win/).test(components?.platform?.value);
   const { model, kind } = gpuOf(components?.webGlBasics?.value);
   if (model) signals.gpu = h12(model);
   if (kind) signals.gpuKind = h12(kind);
@@ -64,6 +69,7 @@ export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } =
   // Akamai format SETTINGS|WINDOW_UPDATE|PRIORITY|PSEUDO_HEADERS; PRIORITY grows with every stream on a connection, so drop it.
   if (typeof http2 === 'string' && http2.length) signals.http2 = h12(http2.split('|').filter((_, i) => i !== 2).join('|'));
   if (typeof headerOrder === 'string' && headerOrder.length) signals.headerOrder = h12(headerOrder);
+  if (emulated) for (const name of EMULATED) delete signals[name];
   return signals;
 }
 // A candidate from another network reaches WIDE_THRESHOLD only with the visit's browser (a gate) and canvas (weight 10: over
@@ -77,7 +83,7 @@ export function matchKeys(signals) {
 }
 const differs = (a, b, key) => a[key] !== undefined && b[key] !== undefined && a[key] !== b[key];
 const GPU_SIGNALS = ['webGlBasics', 'webGlExtensions', 'canvas'];
-// One such change is a returning machine (a monitor, a trip, new fonts); several at once from another address are another machine of the model.
+// One such change is a returning machine (a monitor, a trip, new fonts); several at once from another address, or all three on the same one, are another machine of the model.
 const CHANGES = [['fonts', 'fontPreferences', 'moreFonts'], ['screenResolution'], ['timezone', 'languages']];
 export function similarity(a, b, gates = [], sameAddress = null) {
   if ([...GATES, ...gates].some(key => differs(a, b, key))) return 0;
@@ -86,7 +92,7 @@ export function similarity(a, b, gates = [], sameAddress = null) {
   if ((memory || sameAddress === false) && differs(a, b, 'hardwareConcurrency')) return 0;
   // An operating system is upgraded, not downgraded: a visit with a lower version than the stored one is another machine.
   if (a.osMajor < b.osMajor) return 0;
-  if (sameAddress === false && CHANGES.filter(keys => keys.some(key => differs(a, b, key))).length > 1) return 0;
+  if (CHANGES.filter(keys => keys.some(key => differs(a, b, key))).length > (sameAddress === false ? 1 : 2)) return 0;
   // A driver update changes the renderer text, not the card.
   const sameGpu = a.gpu !== undefined && a.gpu === b.gpu;
   const otherCard = differs(a, b, 'webGlBasics') && !sameGpu;

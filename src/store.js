@@ -63,11 +63,11 @@ const INDEXES = 'CREATE INDEX IF NOT EXISTS events_by_visitor ON events (visitor
 // Scan indexed keys, bounded to newest events; JavaScript ranks rows before fetching signals.
 // On a /24 with 100,000 events the window query and join took 4.0 ms, the scans ranked here 0.6 ms.
 // ponytail: a returning visitor whose heavy signals changed is found only among newest 1000 events of its network.
-const candidateQuery = ({ ip = null, ipPrefix = null, ja4 = null, asn = null, since, limit = 500, perVisitor = 1, heavyKey = null, wideKey = null, alike = 0 }) => {
+const candidateQuery = ({ ip = null, ipPrefix = null, ja4 = null, asn = null, linkedId = null, since, limit = 500, perVisitor = 1, heavyKey = null, wideKey = null, alike = 0 }) => {
   const networkColumn = ip != null ? 'ip' : 'ip_prefix';
   const network = ip != null ? column(ip) : ipPrefix;
   const keys = { ip: ip != null, ipPrefix: ip == null && ipPrefix != null, asn: asn != null, ja4: ja4 != null, heavyKey: heavyKey != null, wideKey: wideKey != null };
-  if (network == null && asn == null && ja4 == null) return null;
+  if (network == null && asn == null && ja4 == null && linkedId == null) return null;
   const scans = [];
   const scan = (extra, scanLimit = CANDIDATE_SCAN) => {
     const args = [];
@@ -76,6 +76,7 @@ const candidateQuery = ({ ip = null, ipPrefix = null, ja4 = null, asn = null, si
     if (keys.ip || keys.ipPrefix) conditions.push(`${networkColumn} = ${bind(column(network))}`);
     if (keys.asn) conditions.push(`asn = ${bind(asn)}`);
     if (keys.ja4) conditions.push(`ja4 = ${bind(ja4Stable(ja4))}`);
+    if (linkedId != null) conditions.push(`linked_id = ${bind(column(linkedId))}`);
     const tiers = [];
     if (keys.heavyKey) tiers.push(`COALESCE(CAST(heavy_key = ${bind(column(heavyKey))} AS INTEGER), 0) * 8`);
     if (keys.ip || keys.ipPrefix) tiers.push(`COALESCE(CAST(${networkColumn} = ${bind(column(network))} AS INTEGER), 0) * 4`);

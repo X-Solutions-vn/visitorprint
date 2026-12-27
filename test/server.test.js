@@ -86,6 +86,22 @@ test('HTTP identify, cookie, API, validation, static files and proxy headers', a
   assert.match(frame.body, /hasStorageAccess\(\)[\s\S]*visitorprintStorageAccess/);
 });
 
+test('matchLinkedId is off by default', async t => {
+  const run = async enabled => {
+    const store = openStore(':memory:');
+    const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: 1, ...(enabled && { matchLinkedId: true }) });
+    const { url } = await start(app);
+    try {
+      const post = ip => call(url + '/identify', { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': ip }, data: JSON.stringify({ ...structuredClone(fixture), linkedId: 'account' }) }).then(r => JSON.parse(r.body).visitorId);
+      const first = await post('203.0.113.7'), second = await post('198.51.100.7');
+      return [first, second];
+    } finally { await app.close(); store.close(); }
+  };
+  const defaults = await run(false), enabled = await run(true);
+  assert.notEqual(defaults[0], defaults[1]);
+  assert.equal(enabled[0], enabled[1]);
+});
+
 test('TLS captures ClientHello JA4 and rejects junk without affecting later requests', async t => {
   const store = openStore(':memory:');
   const app = createServer({ store, tokenSecret: secret, apiKey, tls: { key, cert } });

@@ -84,7 +84,7 @@ test('GPU, long returns, phones and canvas-less Safari use address and retention
     secondCard.webGlBasics.value.renderer = 'Intel UHD Graphics 620';
     assert.equal((await visit(secondCard, '203.0.113.7', 2 * day)).visitorId, first.visitorId, 'second GPU keeps visitor');
     assert.equal((await visit(secondCard, '203.0.113.7', 80 * day)).visitorId, first.visitorId, 'return within 90 days matches');
-    assert.notEqual((await visit(secondCard, '203.0.113.7', 180 * day)).visitorId, first.visitorId, 'return after 100 days is new');
+    assert.equal((await visit(secondCard, '203.0.113.7', 180 * day)).visitorId, first.visitorId, 'return after 100 days matches while its events are kept');
     const phone = structuredClone(fixture.components);
     phone.platform.value = 'iPhone';
     phone.phoneScreen = { value: '402' };
@@ -302,6 +302,34 @@ test('fuzzy-token ancestry stays unverified, while ordinary tokens stay verified
     const ipv6 = await identify({ store, body: structuredClone(fixture), ip: '2001:db8:1:2::1', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7) Mobile', tokenSecret: secret, now: now + 4 });
     const ipv6Again = await identify({ store, body: structuredClone(fixture), ip: '2001:db8:1:2::9', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7) Mobile', tokenSecret: secret, now: now + 5 });
     assert.deepEqual([ipv6Again.event.method, ipv6Again.event.verified, ipv6Again.event.visitorId], ['fuzzy', false, ipv6.event.visitorId]);
+  } finally { store.close(); }
+});
+
+test('the signed-in account finds a visitor on another network', async () => {
+  const store = openStore(':memory:');
+  try {
+    const visit = (ip, linkedId, options = {}) => identify({ store, body: { ...structuredClone(fixture), linkedId }, ip, ja4: null, ipInfo: null, userAgent: fixture.botd.userAgent.value, tokenSecret: secret, now: now + 1, matchLinkedId: true, ...options });
+    const first = await visit('203.0.113.7', 'account');
+    const found = await visit('198.51.100.7', 'account');
+    assert.deepEqual([found.event.visitorId, found.event.method, found.event.verified], [first.event.visitorId, 'fuzzy', false]);
+    const noOption = await identify({ store, body: { ...structuredClone(fixture), linkedId: 'account' }, ip: '192.0.2.7', ja4: null, userAgent: fixture.botd.userAgent.value, tokenSecret: secret, now: now + 2 });
+    assert.notEqual(noOption.event.visitorId, first.event.visitorId);
+    const otherAccount = await visit('192.0.3.7', 'other');
+    assert.notEqual(otherAccount.event.visitorId, first.event.visitorId);
+    const changed = structuredClone(fixture); changed.components.deviceMemory.value++;
+    const otherDevice = await identify({ store, body: { ...changed, linkedId: 'account' }, ip: '192.0.4.7', ja4: null, userAgent: fixture.botd.userAgent.value, tokenSecret: secret, now: now + 3, matchLinkedId: true });
+    assert.notEqual(otherDevice.event.visitorId, first.event.visitorId);
+
+    for (const count of [10, 11]) {
+      const account = 'crowded-' + count;
+      let existing;
+      for (let i = 0; i < count; i++) {
+        existing = await identify({ store, body: { ...structuredClone(fixture), linkedId: account }, ip: `10.${count}.${i}.7`, ja4: null, userAgent: fixture.botd.userAgent.value, tokenSecret: secret, now: now + 100 + count * 20 + i, matchLinkedId: false });
+      }
+      const result = await identify({ store, body: { ...structuredClone(fixture), linkedId: account }, ip: `172.16.${count}.7`, ja4: null, userAgent: fixture.botd.userAgent.value, tokenSecret: secret, now: now + 500 + count, matchLinkedId: true });
+      if (count === 10) assert.equal(result.event.visitorId, existing.event.visitorId);
+      else assert.notEqual(result.event.visitorId, existing.event.visitorId);
+    }
   } finally { store.close(); }
 });
 

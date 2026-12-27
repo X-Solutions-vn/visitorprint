@@ -38,6 +38,7 @@ const brave = n => ({ ...hints({ brands: ['Brave'] }), canvas: n, audio: n, plug
 const touch = { touchSupport: { maxTouchPoints: 5, touchEvent: true, touchStart: true }, screenResolution: undefined };
 const android = { ...touch, platform: 'Linux armv81', deviceMemory: 6, phoneScreen: [393, 2.75], ...gpu('ANGLE (ARM, Vulkan 1.1.97 (Mali-G76 MC4 (0x72110000)), ARM-26.0.0)'), ua: ANDROID };
 const iphone = { ...safari, ...touch, platform: 'iPhone', phoneScreen: [402, 3], ua: IPHONE };
+const emulated = { ...touch, screenResolution: [915, 412], screenFrame: [0, 0, 0, 0], phoneScreen: [412, 2.625], moreFonts: undefined, fontPreferences: 1, ...hints({ mobile: true, platform: 'Android', platformVersion: '13' }), ua: ANDROID };
 const ipad = { ...safari, ...touch };
 const v6 = host => ({ ip: '2001:db8:1:2::' + host });
 const noNetwork = { ja4: null, asn: null };
@@ -117,6 +118,9 @@ const RETURNS = {
   'iPhone: another language': [iphone, { ...iphone, ...japanese }],
   'iPhone: trip with the stored ID, back home without it': [iphone, { ...iphone, ...trip, ip: AWAY, token: true }, iphone],
   'iPad': [ipad, ipad],
+  'second graphics card for five visits, then the first in another time zone': [{}, ...Array(5).fill({ ...secondCard, token: true }), trip],
+  'phone emulation in the developer tools': [{}, { ...emulated }],
+  'back after 100 days, events kept longer than 90 days': [{}, { gap: 100 }],
 };
 
 const STRANGERS = {
@@ -157,10 +161,12 @@ const STRANGERS = {
   'iPhone: model, neighbour': [iphone, { ...iphone, ip: NEIGHBOUR }],
   'iPhone and iPad at one address': [iphone, ipad],
   'iPad: model, another network': [ipad, { ...ipad, ip: AWAY }],
+  'PC of the same model with other fonts, screen and time zone behind one address': [{}, { ...office, ...monitor, ...trip }],
+  'phone emulation on another PC at one address': [{}, { ...emulated, ...windowsGpu('NVIDIA NVIDIA GeForce RTX 3060 (0x00002503)') }],
 };
 
 // Known limits: the same person, but the signals do not tell them from a stranger with the same model. Joining these would
-// also join strangers. Events are kept for 90 days, so nobody is recognised after that.
+// also join strangers. With MATCH_LINKED_ID and a signed-in account all but the HARDWARE ones are recognised (last tests).
 const SPLIT = {
   'browser update on another network': [{}, { ...update, ip: AWAY }],
   'browser update that changes only the audio, another network': [{}, { audio: 1, ip: AWAY }],
@@ -170,10 +176,7 @@ const SPLIT = {
   'fonts installed, another network': [{}, { ...office, ip: AWAY }],
   'memory upgrade': [{}, { deviceMemory: 8 }],
   'second graphics card and a monitor': [{}, { ...secondCard, ...monitor }],
-  'second graphics card for five visits, then the first in another time zone': [{}, ...Array(5).fill({ ...secondCard, token: true }), trip],
-  'phone emulation in the developer tools': [{}, { ua: ANDROID }],
   'back after 40 days on another network': [{}, { gap: 40, ip: AWAY }],
-  'back after 100 days': [{}, { gap: 100 }],
   'VPN behind a proxy: no JA4, another provider': [{ ja4: null }, { ja4: null, ip: AWAY, asn: 9009 }],
   'other TLS, another provider': [{}, { ip: AWAY, asn: 7, ja4: 't13d1717h2_5b57614c22b0_3d5424432f57' }],
   'network unknown': [noNetwork, { ...noNetwork, ip: AWAY }],
@@ -186,11 +189,10 @@ const MERGED = {
   'PC of the same model with the same software, neighbour': [{}, { ip: NEIGHBOUR }],
   'PC of the same model with the same software, another network': [{}, { ip: AWAY }],
   'PC of the same model with another monitor, another network': [{}, { ...monitor, ip: AWAY }],
-  'PC of the same model with other fonts, screen and time zone behind one address': [{}, { ...office, ...monitor, ...trip }],
   'phone of the same model behind one address': [android, android],
 };
 
-async function sameVisitor(visits) {
+async function sameVisitor(visits, account = undefined) {
   const store = openStore(':memory:');
   try {
     let now = 1.7e12, last = null, first = null;
@@ -198,19 +200,23 @@ async function sameVisitor(visits) {
       now += gap * 86400000;
       const body = structuredClone(fixture);
       for (const [name, value] of Object.entries(components)) if (value === undefined) delete body.components[name]; else body.components[name] = { value };
-      last = await identify({ store, body, ip, ja4, ipInfo: { asn }, userAgent: ua, tokenSecret: 's', now, cookieToken: token ? last.visitorToken : null });
+      if (account) body.linkedId = account;
+      last = await identify({ store, body, ip, ja4, ipInfo: { asn }, userAgent: ua, tokenSecret: 's', now, matchLinkedId: !!account, cookieToken: token ? last.visitorToken : null });
       first ??= last.event.visitorId;
     }
     return last.event.visitorId === first;
   } finally { store.close(); }
 }
 
-const check = (title, cases, expected) => test(title, async () => {
+const check = (title, cases, expected, account) => test(title, async () => {
   const other = [];
-  for (const [name, visits] of Object.entries(cases)) if (await sameVisitor(visits) !== expected) other.push(name);
+  for (const [name, visits] of Object.entries(cases)) if (await sameVisitor(visits, account) !== expected) other.push(name);
   assert.deepEqual(other, []);
 });
 check('returning visitors keep their visitorId', RETURNS, true);
 check('strangers get their own visitorId', STRANGERS, false);
 check('known limits: returning visitors that get a new visitorId', SPLIT, false);
 check('known limits: strangers that share a visitorId', MERGED, true);
+const HARDWARE = ['memory upgrade', 'second graphics card and a monitor'];
+check('MATCH_LINKED_ID: signed-in visitors keep their visitorId', { ...RETURNS, ...Object.fromEntries(Object.entries(SPLIT).filter(([name]) => !HARDWARE.includes(name))) }, true, 'account-1');
+check('MATCH_LINKED_ID: other hardware of one account gets its own visitorId', Object.fromEntries(HARDWARE.map(name => [name, SPLIT[name]])), false, 'account-1');

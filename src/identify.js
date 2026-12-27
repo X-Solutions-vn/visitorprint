@@ -197,11 +197,13 @@ async function storedVisitor({ store, body, cookieToken, tokenSecret, oldTokenSe
 
 // The store may be synchronous (SQLite) or return promises (Postgres); every call is awaited.
 // highActivity: more events of the visitor in 24 hours than this flags it (Fingerprint flags its customer's top 2%); 0 = off.
+// matchLinkedId: also look among the visits of the signed-in account (body.linkedId) on any network. The browser sends it, so such a match is not verified either.
 // signals: hashed signals of a stored event, used by bench/live.mjs instead of hashing body.components.
-async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, oldTokenSecret = null, fullUrl = false, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, returnDays = 90, signals = null, highActivity = 100, webhookDue = null, stored = null }) {
+async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, oldTokenSecret = null, fullUrl = false, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, matchLinkedId = false, signals = null, highActivity = 100, webhookDue = null, stored = null }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
   signals ??= signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
   const prefix = ipPrefix(ip);
+  const linkedId = typeof body.linkedId === 'string' ? body.linkedId.slice(0, 256) : null;
   let visitorId = stored?.visitorId ?? null, method, score, fuzzyToken = stored?.fuzzyToken ?? false, visitor = stored?.visitor ?? null;
   if (stored) {
     method = 'stored';
@@ -239,18 +241,24 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       // (one per OS and browser version). On one /24 of a carrier or office, strangers with the same model would merge;
       // phones behind one NAT address still do. They rely on the stored ID and their own network. Tablets showing the desktop
       // site send a desktop User-Agent with a touch screen: iPadOS Safari a Mac one (Macs report no touch points), Android
-      // Chrome a Linux one (a Linux laptop with a touch screen counts too). Same-network computers return for 90 days;
-      // phones and other networks use 30 days. Other networks need canvas: Safari 17+ and Brave send none, so strangers
+      // Chrome a Linux one (a Linux laptop with a touch screen counts too). Same-network computers return as long
+      // as their events are kept; phones and other networks use 30 days. Other networks need canvas: Safari 17+ and Brave send none, so strangers
       // with one model would merge.
       const ua = userAgent ?? '';
       const handheld = /Mobi|Android|iPhone|iPad|iPod/.test(ua) || (/Macintosh|X11; Linux/.test(ua) && body.components.touchSupport?.value?.maxTouchPoints > 0);
       const since = now - candidateDays * 86400000;
+      // One account has a few devices, so its visits need only `threshold` on any network, for phones too. A linkedId with more
+      // than 10 visitors is no single person's (a shared login, a constant), so it says nothing. 31 rows at 3 each show an 11th.
+      const linked = matchLinkedId && linkedId ? await store.candidates({ linkedId, since: 0, perVisitor: 3, limit: 31 }) : [];
+      const account = new Set(linked.map(candidate => candidate.visitorId)).size > 10 ? null : bestMatch(signals, linked, threshold, [], { recent: since });
       const { wideKey, heavyKey } = matchKeys(signals);
-      const options = { ...(handheld && prefix?.includes('.') ? { ip } : { ipPrefix: prefix }), ja4: null, since: handheld ? since : now - Math.max(candidateDays, returnDays) * 86400000, perVisitor: 3, heavyKey };
+      const options = { ...(handheld && prefix?.includes('.') ? { ip } : { ipPrefix: prefix }), ja4: null, since: handheld ? since : 0, perVisitor: 3, heavyKey };
       const here = { recent: since, sameAddress: candidate => ip && candidate.ip ? prefix?.includes(':') || candidate.ip === ip : null };
       // Most returning visitors without a token are found here, so the 1,000-row scan is not needed.
       const alike = heavyKey ? bestMatch(signals, await store.candidates({ ...options, alike: 20 }), threshold, [], here) : null;
-      const near = alike?.score === 1 ? alike : bestMatch(signals, await store.candidates(options), threshold, [], here);
+      let near = alike?.score === 1 ? alike : bestMatch(signals, await store.candidates(options), threshold, [], here);
+      // The 3 newest visits of a visitor may all be from its other graphics card; the lookup above also finds the older ones.
+      if (alike?.visitorId && alike.score > near.score) near = alike;
       m = near;
       if (!handheld && near.score < 1 && signals.canvas) {
         const wideCandidates = await store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3, heavyKey, wideKey });
@@ -258,6 +266,7 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
         // A closer candidate that missed its bar must not hide a match on this network.
         if ((wide.visitorId || !near.visitorId) && wide.score > near.score) m = wide;
       }
+      if (account?.visitorId && (!m.visitorId || account.score >= m.score)) m = account;
     }
     if (m.visitorId) {
       visitorId = m.visitorId;
@@ -271,7 +280,6 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
   }
   visitor ??= visitorId && method !== 'new' ? await store.visitor(visitorId) : null;
   const bot = detectBot(body.botd);
-  const linkedId = typeof body.linkedId === 'string' ? body.linkedId.slice(0, 256) : null;
   const counts = await velocity(store, { visitorId, ip, country: ipInfo?.country ?? null, linkedId }, now);
   const daily = counts.events.intervals['24h'] ?? VELOCITY_LIMIT + 1;
   const event = {
