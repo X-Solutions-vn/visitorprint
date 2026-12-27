@@ -68,6 +68,40 @@ test('overlap rejects guessed signals but keeps returning visits missing WebGL a
   } finally { store.close(); }
 });
 
+test('GPU, long returns, phones and canvas-less Safari use address and retention rules', async () => {
+  const store = openStore(':memory:');
+  try {
+    const day = 86400000;
+    const visit = async (components, ip, t, userAgent = 'Mozilla/5.0 Edge') => (await identify({ store, body: { components }, ip, ja4: nodeJa4, ipInfo: { asn: 64500 }, userAgent, tokenSecret: secret, now: now + t })).event;
+    const computer = structuredClone(fixture.components);
+    computer.webGlBasics.value = { rendererUnmasked: 'NVIDIA GeForce RTX 4070 (0x00002705) D3D11-31.0.15.1' };
+    const first = await visit(computer, '203.0.113.7', 0);
+    const updated = structuredClone(computer);
+    updated.webGlBasics.value.rendererUnmasked = 'NVIDIA GeForce RTX 4070 (0x00002705) D3D11-32.0.15.2';
+    assert.equal((await visit(updated, '203.0.113.7', day)).visitorId, first.visitorId, 'driver update keeps visitor');
+    const secondCard = structuredClone(updated);
+    secondCard.webGlBasics.value.rendererUnmasked = 'Intel UHD Graphics 620 (KBL GT2)';
+    secondCard.webGlBasics.value.renderer = 'Intel UHD Graphics 620';
+    assert.equal((await visit(secondCard, '203.0.113.7', 2 * day)).visitorId, first.visitorId, 'second GPU keeps visitor');
+    assert.equal((await visit(secondCard, '203.0.113.7', 80 * day)).visitorId, first.visitorId, 'return within 90 days matches');
+    assert.notEqual((await visit(secondCard, '203.0.113.7', 180 * day)).visitorId, first.visitorId, 'return after 100 days is new');
+    const phone = structuredClone(fixture.components);
+    phone.platform.value = 'iPhone';
+    phone.phoneScreen = { value: '402' };
+    const iphone = await visit(phone, '203.0.113.7', 181 * day, 'Mozilla/5.0 (iPhone) Mobile');
+    assert.notEqual((await visit(phone, '203.0.113.7', 221 * day, 'Mozilla/5.0 (iPhone) Mobile')).visitorId, iphone.visitorId, 'iPhone return after 40 days is new');
+    const canvasPair = structuredClone(computer);
+    const canvasHome = await visit(canvasPair, '203.0.113.7', 222 * day, 'Mozilla/5.0 Macintosh Safari/17.0');
+    const canvasAway = await visit(canvasPair, '198.51.100.7', 223 * day, 'Mozilla/5.0 Macintosh Safari/17.0');
+    assert.equal(canvasAway.visitorId, canvasHome.visitorId, 'canvas allows same-ASN match');
+    const safari = structuredClone(computer);
+    delete safari.canvas;
+    const noCanvas = await visit(safari, '203.0.113.7', 224 * day, 'Mozilla/5.0 Macintosh Safari/17.0');
+    const stranger = await visit(safari, '192.0.2.7', 225 * day, 'Mozilla/5.0 Macintosh Safari/17.0');
+    assert.notEqual(stranger.visitorId, noCanvas.visitorId, 'canvas-less Safari does not ask other network');
+  } finally { store.close(); }
+});
+
 test('fuzzy match compares the last 3 visits of a candidate, not only the latest', async () => {
   const store = openStore(':memory:');
   try {
@@ -182,7 +216,7 @@ test('wide candidate below its bar cannot hide a passing same-network candidate'
     const first = await visit('203.0.113.7', c => { c.fonts.value = ['a']; c.screenResolution.value = [100, 100]; c.plugins.value = []; });
     const second = await visit('198.51.100.7', c => { c.fonts.value = ['b']; });
     assert.equal(second.method, 'new');
-    const third = await visit('203.0.113.8');
+    const third = await visit('203.0.113.7');
     assert.deepEqual([third.method, third.visitorId], ['fuzzy', first.visitorId]);
   } finally { store.close(); }
 });
@@ -394,7 +428,8 @@ test('smart signals: virtual machine, developer tools, privacy settings, anti-de
     // bot 7, anti-detect 8, VM 14, devtools 8, privacy 6, attack source 13, tor 14, data center proxy 14
     assert.deepEqual(flagged.event.suspectScore, { result: 84 });
     assert.deepEqual(flagged.event.tampering, plain.event.tampering, 'tampering reasons are unchanged');
-    assert.deepEqual(flagged.event.signals, { ...plain.event.signals, webGlBasics: flagged.event.signals.webGlBasics }, 'checks are not signals');
+    const withoutGpu = ({ webGlBasics, gpu, gpuKind, ...signals }) => signals;
+    assert.deepEqual(withoutGpu(flagged.event.signals), withoutGpu(plain.event.signals), 'checks are not signals');
 
     const quiet = await run({ ...structuredClone(fixture), checks: { devtoolsMs: 0, canvasNoise: 0, overridden: [] } }, { ipInfo: { anonymous: ['residential_proxy'] } });
     assert.deepEqual([quiet.event.developerTools, quiet.event.privacySettings, quiet.event.antiDetectBrowser, quiet.event.proxy], [{ result: false }, { result: false }, { result: false, apis: [] }, { result: true, details: { proxyType: 'residential' } }]);

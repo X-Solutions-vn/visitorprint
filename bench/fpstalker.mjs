@@ -50,7 +50,7 @@ const time = text => Date.parse(text.replace(' ', 'T') + 'Z');
 function components(r) {
   const values = {
     canvas: r.canvasJSHashed, plugins: r.pluginsJSHashed,
-    webGlBasics: r.vendorWebGLJS && r.vendorWebGLJS !== 'Not supported' ? [r.vendorWebGLJS, r.rendererWebGLJS] : null,
+    webGlBasics: r.vendorWebGLJS && r.vendorWebGLJS !== 'Not supported' ? { vendorUnmasked: r.vendorWebGLJS, rendererUnmasked: r.rendererWebGLJS } : null,
     fonts: r.fontsFlash && !r.fontsFlash.startsWith('Flash ') ? r.fontsFlashHashed : null,
     platform: r.platformJS, timezone: r.timezoneJS, screenResolution: r.resolutionJS, languages: r.languageHttp, localStorage: r.localJS,
     sessionStorage: r.sessionJS, cookiesEnabled: r.cookiesJS, doNotTrack: r.dntJS, domBlockers: r.adBlock,

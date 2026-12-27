@@ -21,11 +21,11 @@ test('round-trip, duplicate IDs, visitors and candidates', () => {
     assert.throws(() => store.saveEvent(ev({requestId:'a1',visitorId:'changed'})));
     assert.equal(store.visitor('changed'), null);
     assert.deepEqual(store.getEvent('a1'), events[0]);
-    assert.deepEqual(store.candidates({ipPrefix:'203.0.113',ja4:'jaA',since:100}), [{visitorId:'A',signals:{k:'new'}},{visitorId:'C',signals:{k:'value'}},{visitorId:'B',signals:{k:'value'}}]);
+    assert.deepEqual(store.candidates({ipPrefix:'203.0.113',ja4:'jaA',since:100}), [{visitorId:'A',signals:{k:'new'},ip:null,ts:300},{visitorId:'C',signals:{k:'value'},ip:null,ts:250},{visitorId:'B',signals:{k:'value'},ip:null,ts:200}]);
     assert.deepEqual(store.candidates({ipPrefix:'203.0.113',ja4:'jaA',since:100,limit:2}).map(x=>x.visitorId), ['A','C']);
     store.saveEvent(ev({requestId:'x1',visitorId:'X',timestamp:100,signals:{s:'inFilter'}}));
     store.saveEvent(ev({requestId:'x2',visitorId:'X',timestamp:200,ipPrefix:'10.0.0',signals:{s:'outside'}}));
-    assert.deepEqual(store.candidates({ipPrefix:'203.0.113',ja4:null,since:0}).find(x=>x.visitorId==='X'), {visitorId:'X',signals:{s:'inFilter'}});
+    assert.deepEqual(store.candidates({ipPrefix:'203.0.113',ja4:null,since:0}).find(x=>x.visitorId==='X'), {visitorId:'X',signals:{s:'inFilter'},ip:null,ts:100});
     assert.deepEqual(store.candidates({ipPrefix:null,ja4:null,since:0}), []);
   } finally { store.close(); }
 });
@@ -144,7 +144,7 @@ test('candidates look up exact IP addresses', () => {
   try {
     store.saveEvent(ev({ requestId: 'ip1', visitorId: 'one', ip: '203.0.113.7' }));
     store.saveEvent(ev({ requestId: 'ip2', visitorId: 'two', ip: '203.0.113.9' }));
-    assert.deepEqual(store.candidates({ ip: '203.0.113.7', since: 0 }), [{ visitorId: 'one', signals: { k: 'value' } }]);
+    assert.deepEqual(store.candidates({ ip: '203.0.113.7', since: 0 }), [{ visitorId: 'one', signals: { k: 'value' }, ip: '203.0.113.7', ts: 100 }]);
     assert.deepEqual(store.candidates({ ip: null, since: 0 }), []);
   } finally { store.close(); }
 });

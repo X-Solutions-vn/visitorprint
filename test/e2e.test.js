@@ -46,6 +46,8 @@ test('same browser profile keeps its visitorId; event has real Edge JA4', async 
   const sent = JSON.parse(identifyBody);
   assert.match(sent.components.canvas.hash, /^[0-9a-f]{12}$/);
   assert.equal('value' in sent.components.canvas, false);
+  assert.ok(Array.isArray(sent.components.moreFonts.value));
+  assert.ok(sent.components.moreFonts.value.includes('Consolas'));
   assert.ok(Buffer.byteLength(identifyBody) < 12000);
   assert.match(a.visitorId, /^[0-9a-f]{20}$/);
   assert.equal(a.shown, a.visitorId);
@@ -151,6 +153,7 @@ test('phones alike in every signal but screen width get different visitorIds', a
   };
   const pro = await phone(402), e = await phone(390), proAgain = await phone(402);
   assert.equal(pro.ev.signals.phoneScreen.length, 12);
+  assert.equal(Object.hasOwn(pro.ev.signals, 'moreFonts'), false);
   assert.equal(e.ev.method, 'new', 'iPhone 17e (390 px) is not merged into the 17 Pro (402 px)');
   assert.notEqual(e.visitorId, pro.visitorId);
   assert.equal(proAgain.ev.method, 'fuzzy');

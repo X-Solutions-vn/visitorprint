@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { signalsFrom, similarity, bestMatch, MIN_OVERLAP, WIDE_GATES, THRESHOLD } from '../src/match.js';
+import { signalsFrom, similarity, bestMatch, gpuOf, MIN_OVERLAP, WIDE_GATES, THRESHOLD, RETURN_THRESHOLD, WIDE_THRESHOLD } from '../src/match.js';
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/edge-identify-body.json', import.meta.url), 'utf8'));
 const ja4 = 't13d1516h2_8daaf6152771_02713d6af862';
 const userAgent = fixture.botd.userAgent.value;
@@ -13,7 +13,7 @@ test('signalsFrom hashes components and ignores durations', () => {
   for (const name of ['canvas', 'webGlExtensions']) { hashed[name] = { hash: base[name] }; }
   assert.deepEqual(signalsFrom({ components: hashed, ja4, userAgent }), base);
   assert.equal('canvas' in signalsFrom({ components: { canvas: { hash: 'invalid' }, audio: { hash: base.canvas } } }), false);
-  assert.equal(Object.keys(base).length, 39);
+  assert.equal(Object.keys(base).length, 42);
   assert.deepEqual(signalsFrom({ components: { ja4: { value: 1 }, constructor: { value: 1 } } }), {});
   assert.equal('phoneScreen' in signalsFrom({ components: { phoneScreen: { value: '402' } } }), true);
   assert.ok(Object.values(base).every(v => /^[0-9a-f]{12}$/.test(v)));
@@ -23,9 +23,9 @@ test('signalsFrom hashes components and ignores durations', () => {
 });
 test('similarity weighted formula and fixture mutations', () => {
   assert.equal(THRESHOLD, 0.8);
-  assert.deepEqual(WIDE_GATES, ['timezone', 'languages']);
+  assert.deepEqual(WIDE_GATES, ['timezone', 'languages', 'hardwareConcurrency', 'moreFonts']);
   for (const key of ['webGlBasics', 'deviceMemory', 'hardwareConcurrency']) {
-    const changed = { ...base, [key]: 'changed' };
+    const changed = { ...base, [key]: 'changed', ...(key === 'webGlBasics' && { gpu: 'changed' }) };
     assert.equal(similarity(base, changed), 0, key);
   }
   const noMemory = { ...base };
@@ -67,6 +67,64 @@ test('bestMatch threshold, overlap and tie order', () => {
   const gatedWide = { canvas: 'c', timezone: 'UTC', languages: 'en' };
   assert.deepEqual(bestMatch(gatedWide, [{ visitorId: 'wide', signals: { ...gatedWide, timezone: 'Asia/Tokyo' } }], 0.8, WIDE_GATES), { visitorId: null, score: 0 });
 });
+test('GPU extraction and same-address hardware rules', () => {
+  const renderers = [
+    ['ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Ti SUPER (0x00002705) Direct3D11 vs_5_0 ps_5_0, D3D11)', { model: 'geforce rtx 4070 ti super 0x00002705', kind: 'discrete' }],
+    ['ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL 4.6 (Core Profile) Mesa 23.1)', { model: 'uhd graphics 620 kbl gt2', kind: 'integrated' }],
+    ['ANGLE (AMD, AMD Radeon Graphics (radeonsi, renoir, LLVM 15.0.7, DRM 3.49, 6.2), OpenGL 4.6)', { model: 'radeon graphics renoir', kind: 'integrated' }],
+    ['ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Pro, Unspecified Version)', { model: 'apple m1 pro', kind: null }],
+    ['Adreno (TM) 740', { model: 'adreno 740', kind: null }],
+    ['ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)', { model: null, kind: 'software' }],
+  ];
+  for (const [renderer, expected] of renderers) assert.deepEqual(gpuOf({ rendererUnmasked: renderer }), expected);
+  for (const value of [undefined, null, 'x', [], { rendererUnmasked: 7 }]) assert.deepEqual(gpuOf(value), { model: null, kind: null });
+  const old = { webGlBasics: 'card-a', gpu: 'id-a', gpuKind: 'integrated', deviceMemory: 'mem', hardwareConcurrency: 'cpu', canvas: 'c', fonts: 'f', screenResolution: 's', timezone: 'z', languages: 'l' };
+  const newDriver = { ...old, webGlBasics: 'new-driver' };
+  assert.equal(similarity(old, newDriver), 1);
+  const secondCard = { ...old, webGlBasics: 'card-b', gpu: 'id-b', gpuKind: 'discrete' };
+  assert.equal(similarity(old, secondCard, [], true), THRESHOLD);
+  assert.equal(similarity(old, secondCard), 0);
+  assert.equal(similarity(old, secondCard, [], false), 0);
+  assert.equal(similarity({ ...old, fonts: 'x', screenResolution: 'x' }, old, [], false), 0);
+  assert.ok(similarity({ ...old, fonts: 'x', screenResolution: 'x' }, old, [], true) > 0);
+  assert.equal(similarity({ ...old, fonts: 'x', screenResolution: 'x' }, old, [], null) > 0, true);
+  assert.equal(similarity({ ...old, osMajor: '000000000010' }, { ...old, osMajor: '000000000011' }), 0);
+  assert.equal(similarity({ ...old, osMajor: '000000000011' }, { ...old, osMajor: '000000000010' }), 1);
+  const noMemory = { ...old };
+  delete noMemory.deviceMemory;
+  assert.equal(similarity({ ...noMemory, hardwareConcurrency: 'different' }, noMemory, [], false), 0);
+  assert.ok(similarity({ ...noMemory, hardwareConcurrency: 'different' }, noMemory, [], true) > 0);
+  assert.ok(similarity({ ...noMemory, hardwareConcurrency: 'different' }, noMemory, [], null) > 0);
+  assert.equal(similarity(old, { ...secondCard, fonts: 'changed' }, [], true), 0);
+  const noMemoryOld = { ...old };
+  delete noMemoryOld.deviceMemory;
+  assert.equal(similarity(noMemoryOld, { ...secondCard, deviceMemory: undefined }, [], true), 0);
+  assert.ok(similarity({ ...old, fonts: 'changed' }, old, [], false) > 0);
+  const oldWithoutGpu = { ...old };
+  delete oldWithoutGpu.gpu;
+  assert.equal(similarity(oldWithoutGpu, { ...oldWithoutGpu, webGlBasics: 'changed' }), 0);
+});
+
+test('bestMatch enforces recency and prefers home address ties', () => {
+  const s = { canvas: 'c' };
+  const candidates = [{ visitorId: 'away', signals: s, ip: '203.0.113.8', ts: 30 }, { visitorId: 'home', signals: s, ip: '203.0.113.7', ts: 30 }];
+  const isHome = c => c.ip === '203.0.113.7';
+  assert.equal(bestMatch(s, candidates, 0.8, [], { sameAddress: isHome }).visitorId, 'home');
+  assert.equal(bestMatch(s, [...candidates].reverse(), 0.8, [], { sameAddress: isHome }).visitorId, 'home');
+  const a = { canvas: 'c', timezone: 'z', languages: 'l' };
+  const b = { ...a, languages: 'x' };
+  assert.ok(similarity(a, b) > THRESHOLD && similarity(a, b) < RETURN_THRESHOLD);
+  assert.equal(bestMatch(a, [{ visitorId: 'recent', signals: b, ts: 30 }], 0.8, [], { recent: 20 }).visitorId, 'recent');
+  assert.equal(bestMatch(a, [{ visitorId: 'old', signals: b, ts: 10 }], 0.8, [], { recent: 20 }).visitorId, null);
+  assert.equal(bestMatch(a, [{ visitorId: 'home', signals: a, ts: 10 }], 0.8, [], { recent: 20, sameAddress: () => true }).visitorId, 'home');
+  const highA = { canvas: 'c', webGlBasics: 'w', timezone: 'z', languages: 'l', fonts: 'f' };
+  const highB = { ...highA, languages: 'x' };
+  assert.ok(similarity(highA, highB) > RETURN_THRESHOLD && similarity(highA, highB) < WIDE_THRESHOLD);
+  const oldHigh = [{ visitorId: 'old', signals: highB, ts: 10 }];
+  assert.equal(bestMatch(highA, oldHigh, 0.8, [], { recent: 20, sameAddress: () => true }).visitorId, 'old');
+  assert.equal(bestMatch(highA, oldHigh, 0.8, [], { recent: 20, sameAddress: () => false }).visitorId, null);
+});
+
 test('bestMatch reads perfect candidate signals once and skips later candidates', () => {
   let firstReads = 0, secondReads = 0;
   const candidates = [

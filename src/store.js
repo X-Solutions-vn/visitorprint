@@ -41,9 +41,9 @@ const repeats = () => {
   };
 };
 // ponytail: one cache per process; signals deleted by another Postgres process stay until pushed out, but rows always come from the database.
-const cacheSignals = (cache, id, visitorId, signals) => {
+const cacheSignals = (cache, id, visitorId, { signals, ip = null }) => {
   cache.delete(id);
-  cache.set(id, { visitorId, signals });
+  cache.set(id, { visitorId, signals, ip });
   if (cache.size > SIGNAL_CACHE) cache.delete(cache.keys().next().value);
 };
 const COLUMNS = ['wide_key TEXT', 'heavy_key TEXT', 'ip TEXT', 'linked_id TEXT', 'country TEXT', 'device_key TEXT', 'android_key TEXT', 'webhook_due BIGINT', 'webhook_tries INTEGER'];
@@ -287,6 +287,14 @@ export function openStore(file) {
   const candidateQueries = new Map();
   const candidateStatement = query => query.scans.map(scan => { if (!candidateQueries.has(scan.text)) { const statement = prepare(scan.text); statement.setReturnArrays(true); candidateQueries.set(scan.text, statement); } return [candidateQueries.get(scan.text), scan.args]; });
   const candidateData = prepare('SELECT data FROM events WHERE id = $1');
+  const read = (id, visitorId) => {
+    if (signalCache.get(id)?.visitorId !== visitorId) {
+      const event = candidateData.get(id);
+      if (!event) return { signals: {}, ip: null };
+      cacheSignals(signalCache, id, visitorId, JSON.parse(event.data));
+    }
+    return signalCache.get(id);
+  };
   const velocityLite = Object.fromEntries(Object.entries(VELOCITY).filter(([, [, columns]]) => columns.length).map(([name, [key, columns]]) => {
     const stmt = prepare(`SELECT ${['ts', ...columns].join(', ')} FROM events WHERE ${key} = $1 AND ts > $2 AND ts <= $3 ORDER BY ts DESC, id DESC LIMIT $4`);
     stmt.setReturnArrays(true);
@@ -324,17 +332,12 @@ export function openStore(file) {
       const query = candidateQuery(o);
       if (!query) return [];
       const rows = rankCandidates(candidateStatement(query).flatMap(([statement, args]) => statement.all(...args)), query.perVisitor, query.limit);
-      return rows.map(([visitorId, id]) => ({
+      return rows.map(([visitorId, id, ts]) => ({
         visitorId,
-        // Only parse signals for candidates bestMatch reaches; it stops once score is perfect.
-        get signals() {
-          const cached = signalCache.get(id);
-          if (cached?.visitorId === visitorId) return cached.signals;
-          const event = candidateData.get(id);
-          const signals = event ? JSON.parse(event.data).signals : {};
-          if (event) cacheSignals(signalCache, id, visitorId, signals);
-          return signals;
-        },
+        // Parse event once, only when matching reads its signals or address.
+        get signals() { return read(id, visitorId).signals; },
+        get ip() { return read(id, visitorId).ip; },
+        ts: Number(ts),
       }));
     },
     visits(visitorId, { limit = 50 } = {}) { return toEvents(q.visits.all(visitorId, limit)); },
@@ -397,20 +400,20 @@ export async function openPgStore(url) {
         const scans = query.scans.map((scan, i) => `(${scan.text.replace(/\$(\d+)/g, (_, n) => '$' + (Number(n) + (i ? query.scans[0].args.length : 0)))})`).join(' UNION ALL ');
         const rows = await q(scans, query.scans.flatMap(scan => scan.args));
         const ranked = rankCandidates(rows.map(row => [row.visitor_id, Number(row.id), Number(row.ts), Number(row.tier)]), query.perVisitor, query.limit);
-        const signals = new Map();
+        const events = new Map();
         const ids = [];
         for (const [visitorId, id] of ranked) {
           const cached = signalCache.get(id);
-          if (cached?.visitorId === visitorId) signals.set(id, cached.signals);
+          if (cached?.visitorId === visitorId) events.set(id, cached);
           else ids.push(id);
         }
         const fetched = ids.length ? await q('SELECT id, visitor_id, data FROM events WHERE id = ANY($1::bigint[])', [ids]) : [];
         for (const row of fetched) {
-          const id = Number(row.id), value = JSON.parse(row.data).signals;
+          const id = Number(row.id), value = JSON.parse(row.data);
           cacheSignals(signalCache, id, row.visitor_id, value);
-          signals.set(id, value);
+          events.set(id, signalCache.get(id));
         }
-        return ranked.map(([visitorId, id]) => ({ visitorId, signals: signals.get(id) ?? {} }));
+        return ranked.map(([visitorId, id, ts]) => ({ visitorId, ts, signals: events.get(id)?.signals ?? {}, ip: events.get(id)?.ip ?? null }));
       },
       async visits(visitorId, { limit = 50 } = {}) { return toEvents(await q(SQL.visits, [visitorId, limit])); },
       search(o) { return searchEvents(q, o); },

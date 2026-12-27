@@ -221,15 +221,17 @@ The write and search calls follow Fingerprint's Server API v3:
 
 1. **Stored ID.** The signed token lives in an httpOnly cookie, `localStorage` and IndexedDB. Any valid copy wins (`method: stored`).
    An app without its token is found by its device ID (`method: device`, see Apps) and goes no further.
-2. **Fuzzy match.** With no token: candidates are visitors seen in the last 30 days from the same IPv4 /24 (IPv6 /64), the same
-   ASN or the same stable JA4. Each signal is hashed; similarity is the weighted share of equal signals (canvas, WebGL, audio
-   and fonts weigh most; timezone, language and screen weigh little). Only signals both visits have are compared, so both must share at least 70% (by weight) of the richer visit’s signals, else a visit sending two or three guessable signals would match anyone on its /24; component names other than FingerprintJS’s own and `phoneScreen` are ignored. The best of each candidate's last 3 matching visits
-   counts. Another browser family, a phone of another screen width, another graphics card (WebGL), another amount of memory or, in browsers that report memory, another number of CPU cores never matches (a signal only one visit has does not count as different). A PC that switches between two graphics cards therefore gets one visitorId for each, unless it still has its stored ID. For Brave (named in its client hints;
+2. **Fuzzy match.** With no token: candidates are visitors seen in the last 90 days from the same IPv4 /24 (IPv6 /64; phones 30
+   days), or in the last 30 days from the same ASN or with the same stable JA4. Each signal is hashed; similarity is the weighted share of equal signals (canvas, WebGL, audio
+   and fonts weigh most; timezone, language and screen weigh little). Only signals both visits have are compared, so both must share at least 70% (by weight) of the richer visit’s signals, else a visit sending two or three guessable signals would match anyone on its /24; component names other than FingerprintJS’s own, `phoneScreen` and `moreFonts` are ignored. The best of each candidate's last 3 matching visits
+   counts. Another browser family, a phone of another screen width, another graphics card, another amount of memory, an older version of the operating system or, in browsers that report memory, another number of CPU cores never matches (a signal only one visit has does not count as different).
+   The graphics card is compared by model and chip ID, so a driver update, which changes the WebGL renderer text, is not another card. A PC that switches between its integrated and its discrete card, or falls back to software rendering, keeps its visitorId on the same IP address when it reports memory and everything outside the graphics signals (WebGL, canvas) is equal.
+   From another address of the same /24, where a colleague's PC of the same model is as likely as the visitor, another number of CPU cores never matches in any browser, and at most one of these groups may have changed: fonts, screen, time zone and languages. At equal scores the visitor last seen on the same IP address wins. A candidate last seen more than 30 days ago needs a score ≥ 0.90 on the same address and ≥ 0.95 on another. For Brave (named in its client hints;
    its User-Agent is Chrome's) the signals it randomises per session are left out: canvas, audio, plugins, CPU count and
    memory. A candidate from the same /24 needs a
-   score ≥ 0.80; one that shares only the ASN or the JA4 needs ≥ 0.95 and the same time zone and languages, because thousands of browsers share those (see
+   score ≥ 0.80; one that shares only the ASN or the JA4 needs ≥ 0.95 and the same time zone, languages, CPU core count and additional fonts (`moreFonts`), because thousands of browsers share those (see
    Accuracy), so those are looked up, through an index, among visits with the visitor's browser and canvas only (when both
-   visits have a canvas, 0.95 needs both). On every network the newest 1,000 visits sharing all heavy signals (browser, canvas, WebGL, audio, fonts, font preferences, JA4) are read first, then the newest 1,000 of the network; the best 500 are compared. A busy network therefore neither pushes a returning visitor out nor slows the lookup (see Performance). A returning visitor whose heavy signals changed is found only among those newest 1,000 visits of its network. The best score that passes its bar reuses the old ID.
+   visits have a canvas, 0.95 needs both). A visit without a canvas (Safari 17+, Brave) is not looked up on other networks: it has too few signals left to tell two machines of one model apart. On every network the newest 1,000 visits sharing all heavy signals (browser, canvas, WebGL, audio, fonts, font preferences, JA4) are read first, then the newest 1,000 of the network; the best 500 are compared. A busy network therefore neither pushes a returning visitor out nor slows the lookup (see Performance). A returning visitor whose heavy signals changed is found only among those newest 1,000 visits of its network. The best score that passes its bar reuses the old ID.
    Phones and tablets (a mobile User-Agent, or a Mac or
    Linux User-Agent with a touch screen: iPadOS Safari, an Android tablet showing the desktop site) get no ASN or JA4
    candidates: every unit of a model sends the same signals, so strangers with that model on one carrier, or anywhere
@@ -248,6 +250,12 @@ screen size out on Safari 17+, and iOS Private tabs report a fake screen (an iPh
 viewport, so this is what tells iPhone models apart. In the iOS 26.5 Simulator an iPhone 17 Pro Max, 17 Pro and 17e got three
 visitor IDs, and each kept its ID between a Private and a normal tab. Landscape phones and tablets send nothing.
 
+Computers also send `moreFonts`: which of 122 fonts are installed that FingerprintJS does not check (it checks 50). They come with
+Office, Adobe, Windows versions, developer tools, Vietnamese software and Linux. On one PC the list was the same in two profiles
+and in private windows of Edge (17 fonts), Brave (13), Firefox (17) and WebKit (16), took about 50 ms in Chromium and 18 ms in
+Firefox and WebKit, and did not pick up web fonts of the page. How often it tells two PCs of one model apart is not measured:
+there was only one PC.
+
 ## Accuracy
 
 `bench/fpstalker.mjs` replays the [FP-Stalker](https://github.com/Spirals-Team/FPStalker) dataset: 14,998 real fingerprints of
@@ -257,19 +265,19 @@ in an incognito window or after clearing site data. Shares of the 22,667 visits 
 
 | Candidates and bars | Same visitorId | Another browser's | New visitorId | First visits merged | visitorIds per browser |
 | --- | --- | --- | --- | --- | --- |
-| Same /24 only (no JA4), 0.80 | 72.0% | 1.5% | 26.5% | 2.7% | 4.55 |
-| Same /24, ASN or JA4, all at 0.80 | 77.5% | 9.8% | 12.6% | 14.0% | 2.85 |
-| **Same /24 at 0.80, ASN or JA4 only at 0.95 (default)** | **81.5%** | **1.8%** | 16.7% | 3.6% | 3.34 |
-| Same /24 at 0.80, ASN or JA4 only at 0.90 | 81.5% | 4.4% | 14.1% | 6.3% | 3.01 |
-| Same /24 at 0.85, ASN or JA4 only at 0.95 | 80.3% | 1.7% | 18.0% | 3.5% | 3.49 |
-| Same /24 at 0.75, ASN or JA4 only at 0.95 | 82.6% | 2.0% | 15.4% | 4.0% | 3.17 |
+| Same /24 only (no JA4), 0.80 | 72.6% | 1.5% | 25.9% | 2.8% | 4.43 |
+| Same /24, ASN or JA4, all at 0.80 | 77.6% | 10.0% | 12.4% | 14.1% | 2.78 |
+| **Same /24 at 0.80, ASN or JA4 only at 0.95 (default)** | **81.9%** | **1.8%** | 16.3% | 3.7% | 3.23 |
+| Same /24 at 0.80, ASN or JA4 only at 0.90 | 81.7% | 4.5% | 13.8% | 6.5% | 2.93 |
+| Same /24 at 0.85, ASN or JA4 only at 0.95 | 80.7% | 1.7% | 17.5% | 3.6% | 3.38 |
+| Same /24 at 0.75, ASN or JA4 only at 0.95 | 83.0% | 2.0% | 15.0% | 4.0% | 3.07 |
 
 Candidates from other networks are looked up by browser and canvas in every row, as the server does.
 "First visits merged" is the share of 2,273 first visits (or returns after 30+ days) given an existing browser's ID. For
 comparison, a hash of all signals (the visitorId of open-source FingerprintJS) stays the same for 51.8% of returning visits and
 merges 2.2% of first visits. A proxy, not production accuracy: 2016 signals (Flash fonts, no audio; 75% of rows lack WebGL),
 the timezone as a UTC offset, IPs hashed one per address, so a /24 holds only the browsers behind one address (behind a
-carrier-grade NAT it holds far more, which is why the same-network bar is not 0.75), no memory or CPU core count (so the table does not measure those two rules), no
+carrier-grade NAT it holds far more, which is why the same-network bar is not 0.75), no memory, CPU core count, OS version or additional fonts (so the table does not measure the rules on those, nor the one on two graphics cards), no
 ASN, and the browser family in place of the JA4 (every user of a browser is a candidate), and few phones (38 of the 1,819
 browsers; phones match only on their own address on IPv4, their /64 on IPv6). A browser that keeps its storage keeps its ID;
 the table is the worst case.
@@ -280,7 +288,19 @@ visitorId; on the same /24 they still match. Live browsers (end-to-end tests, on
 re-identified themselves after a timezone/locale/window change (0.88-0.93) and in private windows, and were never merged with
 each other. Six Chrome versions on that PC (151 to 161, automated, one JA4 family): updates changed only the audio (151 to 153) and canvas (157 to 159) signals; the worst pair, 151 against 159, scores 0.84, which the 0.80 bar accepts on the same /24.
 
-Live traffic was not measured (there was none). To measure it, send the signed-in account as `linkedId` and count visitorIds
+`test/cases.test.js` states for 133 situations whether a visitor without its stored ID is recognised: updates of the browser, the
+system and the graphics driver, a second graphics card, monitors, trips, VPNs, installed fonts, private windows, phones, long
+breaks, and other machines of the same model. Of these, 74 returning visitors keep their visitorId and 37 strangers get their own; the other 22
+are listed as known limits: 17 returning visitors that get a new visitorId (such as a browser update on another network, a memory upgrade, or a
+phone that moved from Wi-Fi to mobile data) and 5 pairs of strangers that share one (such as two phones of one model behind one
+address). They stay because joining the first kind would join strangers with a machine of the same model, and because the second kind sends the same signals.
+
+Live traffic was not measured (there was none). Once a server has visits, `node bench/live.mjs visitorprint.db` (or a
+`postgres://` URL; `--days`, `--threshold` and `--wide` try other settings) measures it: it replays the stored visits whose visitor is known for certain, because
+they came with a trusted stored ID or began a new visitor, as if none had a stored ID, and reports for computers and phones how
+often each got the same visitorId, another visitor's or a new one, and which signals had changed on the visits not recognised. It only reads the
+database. A visitor who had cleared the stored ID counts as two, so the share of wrong matches it gives is an upper limit.
+A second way: send the signed-in account as `linkedId` and count visitorIds
 per account (missed matches raise it, and so do people's other devices) and accounts per visitorId (wrong merges raise it, and
 so do shared devices). Fingerprint Pro on the same pages with the same `linkedId` gives its two numbers for the same people and
 devices, so the gap between the two is down to identification. On SQLite (on Postgres write `data::jsonb->>'linkedId'`):
@@ -468,7 +488,7 @@ for 200 events and 1,280 candidate queries, four processes starting together cre
 servers on one database recognise each other's visitor, and simultaneous first visits handled by two processes get one
 visitorId. Measured with two real server processes on one database, 40 pairs of simultaneous first visits from one /24, one
 to each process: 40 pairs got two visitorIds before the per-prefix lock, none with it. Visits with the token of a known visitor do not take the lock.
-`test/bench.test.js` checks the benchmark's dump parser and replay on made-up rows. The benchmark itself needs the data:
+`test/live.test.js` checks the replay of stored visits. `test/bench.test.js` checks the benchmark's dump parser and replay on made-up rows. The benchmark itself needs the data:
 download `extension1.txt.tar.gz` and `extension2.txt.tar.gz` from the FP-Stalker repository (AGPL-3.0; the data is not copied
 here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.8] [--wide 0.95]`
 (about 15 seconds on one PC).
@@ -485,7 +505,7 @@ there outside an app, with a made-up Android ID), and `Probe.swift` as an app th
 ## Not covered (compared with Fingerprint Pro)
 
 - No machine-learned matching: weights and thresholds are hand-set, checked on the tests and the offline replay above.
-  Accuracy on live traffic is not measured (see the end of Accuracy for how).
+  Accuracy on live traffic is not measured (`bench/live.mjs` does it once a server has visits, see the end of Accuracy).
 - Devices of one model look alike: phones of the same screen width (an iPhone 16 Pro and an iPhone 17 Pro are both 402 px
   wide) and iOS version behind one IPv4 address (or IPv6 /64) merge when they have no stored ID (on other networks
   they are kept apart, at the cost
@@ -511,7 +531,7 @@ there outside an app, with a made-up Android ID), and `Probe.swift` as an app th
 - The free VPN lists catch commercial VPN servers, hosting ranges and Tor exits, not residential proxies or a VPN on a home
   line. The paid GeoIP2 Anonymous-IP database was tried only with MaxMind's test file.
 - Fewer signals than the 100+ Fingerprint Pro states: on Edge 159 the agent sends 42 FingerprintJS components, 23 BotD
-  checks and the phone screen; the server adds JA4, HTTP/2, header order, IP, ASN, country, IP lists and p0f.
+  checks, the additional fonts and, on phones, the phone screen; the server adds JA4, HTTP/2, header order, IP, ASN, country, IP lists and p0f.
 - The app libraries (see Apps) send the device ID and the token, none of the other device signals Fingerprint's SDKs
   collect. Nothing is published to npm, Maven Central or a Swift package index: install from this repository (npm and
   Swift package from its URL or path, the Android library through a Maven repository you publish it to). The Android one ran on

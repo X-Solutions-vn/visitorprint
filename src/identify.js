@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { detect, detectors } from '@fingerprintjs/botd';
-import { signalsFrom, bestMatch, matchKeys, THRESHOLD, WIDE_THRESHOLD, WIDE_GATES } from './match.js';
+import { signalsFrom, bestMatch, matchKeys, WEIGHTS, THRESHOLD, WIDE_THRESHOLD, WIDE_GATES } from './match.js';
 import { detectVpn, ipv6Groups } from './network.js';
 
 export const MIN_SIGNALS = 10;
@@ -197,9 +197,10 @@ async function storedVisitor({ store, body, cookieToken, tokenSecret, oldTokenSe
 
 // The store may be synchronous (SQLite) or return promises (Postgres); every call is awaited.
 // highActivity: more events of the visitor in 24 hours than this flags it (Fingerprint flags its customer's top 2%); 0 = off.
-async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, oldTokenSecret = null, fullUrl = false, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, highActivity = 100, webhookDue = null, stored = null }) {
+// signals: hashed signals of a stored event, used by bench/live.mjs instead of hashing body.components.
+async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, oldTokenSecret = null, fullUrl = false, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, returnDays = 90, signals = null, highActivity = 100, webhookDue = null, stored = null }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
-  const signals = signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
+  signals ??= signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
   const prefix = ipPrefix(ip);
   let visitorId = stored?.visitorId ?? null, method, score, fuzzyToken = stored?.fuzzyToken ?? false, visitor = stored?.visitor ?? null;
   if (stored) {
@@ -230,7 +231,7 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
   }
   let m = { visitorId: null, score: 0 };
   if (!visitorId) {
-    if (!app && Object.keys(signals).length >= MIN_SIGNALS) {
+    if (!app && Object.keys(signals).filter(key => WEIGHTS[key] !== 0).length >= MIN_SIGNALS) {
       // Visitors from the same /24 (/64) match at `threshold`. Visitors sharing only the ASN or the JA4 are far more
       // numerous, so they must look almost identical (see bench/fpstalker.mjs). The best score that passes its bar wins.
       // Not for phones and tablets: every unit of a model looks the same (one GPU, font set and screen; iOS Safari skips
@@ -238,17 +239,20 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       // (one per OS and browser version). On one /24 of a carrier or office, strangers with the same model would merge;
       // phones behind one NAT address still do. They rely on the stored ID and their own network. Tablets showing the desktop
       // site send a desktop User-Agent with a touch screen: iPadOS Safari a Mac one (Macs report no touch points), Android
-      // Chrome a Linux one (a Linux laptop with a touch screen counts too).
+      // Chrome a Linux one (a Linux laptop with a touch screen counts too). Same-network computers return for 90 days;
+      // phones and other networks use 30 days. Other networks need canvas: Safari 17+ and Brave send none, so strangers
+      // with one model would merge.
       const ua = userAgent ?? '';
       const handheld = /Mobi|Android|iPhone|iPad|iPod/.test(ua) || (/Macintosh|X11; Linux/.test(ua) && body.components.touchSupport?.value?.maxTouchPoints > 0);
       const since = now - candidateDays * 86400000;
       const { wideKey, heavyKey } = matchKeys(signals);
-      const options = { ...(handheld && prefix?.includes('.') ? { ip } : { ipPrefix: prefix }), ja4: null, since, perVisitor: 3, heavyKey };
+      const options = { ...(handheld && prefix?.includes('.') ? { ip } : { ipPrefix: prefix }), ja4: null, since: handheld ? since : now - Math.max(candidateDays, returnDays) * 86400000, perVisitor: 3, heavyKey };
+      const here = { recent: since, sameAddress: candidate => ip && candidate.ip ? prefix?.includes(':') || candidate.ip === ip : null };
       // Most returning visitors without a token are found here, so the 1,000-row scan is not needed.
-      const alike = heavyKey ? bestMatch(signals, await store.candidates({ ...options, alike: 20 }), threshold) : null;
-      const near = alike?.score === 1 ? alike : bestMatch(signals, await store.candidates(options), threshold);
+      const alike = heavyKey ? bestMatch(signals, await store.candidates({ ...options, alike: 20 }), threshold, [], here) : null;
+      const near = alike?.score === 1 ? alike : bestMatch(signals, await store.candidates(options), threshold, [], here);
       m = near;
-      if (!handheld && near.score < 1) {
+      if (!handheld && near.score < 1 && signals.canvas) {
         const wideCandidates = await store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3, heavyKey, wideKey });
         const wide = bestMatch(signals, wideCandidates, Math.max(threshold, wideThreshold), WIDE_GATES);
         // A closer candidate that missed its bar must not hide a match on this network.

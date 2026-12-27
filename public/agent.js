@@ -65,6 +65,48 @@ function phoneScreen() {
   return [Math.round(vv.width * vv.scale), devicePixelRatio];
 }
 
+// Fonts FingerprintJS does not check (its own list has 50): they come with Office, Adobe, Windows versions, developer tools,
+// Vietnamese software and Linux, so two PCs of one model with other software differ. Measured in an empty frame, because in
+// the page itself a web font the site loaded counted as installed. The frame is rendered, not hidden: in a hidden one Firefox
+// with fingerprinting protection gives another list. About 50 ms in Chromium, 18 ms in Firefox and WebKit, so load() keeps
+// the list. Phones and tablets are skipped: their fonts come with the OS.
+const MORE_FONTS = (
+  'Aharoni|Aldhabi|Aptos|Aptos Display|Avenir Next|Bahnschrift|Baskerville Old Face|Bell MT|Berlin Sans FB|' +
+  'Bernard MT Condensed|Bodoni MT|Book Antiqua|Bookman Old Style|Bradley Hand ITC|Britannic Bold|Brush Script MT|' +
+  'Calisto MT|Cascadia Code|Cascadia Mono|Castellar|Centaur|Chiller|Colonna MT|Cooper Black|Copperplate Gothic Bold|' +
+  'Consolas|Curlz MT|DejaVu Sans|DengXian|Dubai|Ebrima|Edwardian Script ITC|Elephant|Engravers MT|Eras Bold ITC|FangSong|' +
+  'Felix Titling|Fira Code|Fira Sans|Footlight MT Light|Forte|Freestyle Script|French Script MT|Gabriola|Gadugi|Garamond|' +
+  'Gigi|Gill Sans MT|Gloucester MT Extra Condensed|Goudy Old Style|Harlow Solid Italic|Harrington|High Tower Text|' +
+  'HoloLens MDL2 Assets|Imprint MT Shadow|Informal Roman|Inter|JetBrains Mono|Jokerman|Juice ITC|KaiTi|Kristen ITC|' +
+  'Kunstler Script|Lato|Leelawadee UI|Liberation Sans|Lucida Fax|Lucida Handwriting|Magneto|Maiandra GD|Malgun Gothic|' +
+  'Matura MT Script Capitals|Meiryo|Microsoft JhengHei|Microsoft YaHei|Mistral|Modern No. 20|Mongolian Baiti|Montserrat|' +
+  'MS Reference Sans Serif|Myriad Pro|Niagara Solid|Nirmala UI|Noto Sans|Old English Text MT|Onyx|Open Sans|OpenSymbol|' +
+  'Papyrus|Parchment|Perpetua|Playbill|Poor Richard|Poppins|Rage Italic|Ravie|Roboto|Rockwell|Sans Serif Collection|' +
+  'Script MT Bold|Segoe Fluent Icons|Segoe UI Variable|Showcard Gothic|Sitka Text|Snap ITC|Source Code Pro|Stencil|SWGDT|' +
+  'Tahoma|Tempus Sans ITC|Tw Cen MT|Ubuntu|Urdu Typesetting|UTM Avo|Viner Hand ITC|Vivaldi|Vladimir Script|VNI-Times|' +
+  '.VnTime|Wide Latin|Yu Gothic|Yu Mincho'
+).split('|');
+
+
+function moreFonts() {
+  if (matchMedia('(pointer: coarse)').matches) return undefined;
+  const frame = document.createElement('iframe');
+  try {
+    frame.style.cssText = 'position:absolute;width:0;height:0;border:0;visibility:hidden';
+    frame.tabIndex = -1; frame.setAttribute('aria-hidden', 'true');
+    document.documentElement.append(frame);
+    const context = frame.contentDocument.createElement('canvas').getContext('2d');
+    const width = font => { context.font = '72px ' + font; return context.measureText('mmMwWLliI0O&1').width; };
+    const missing = width('serif');
+    return MORE_FONTS.filter(font => width('"' + font + '",serif') !== missing);
+  } catch { return undefined; } finally { frame.remove(); }
+}
+
+
+
+
+
+
 // Checks for the server's smart signals, sent apart from the components (they would change the visitor's signals).
 // devtoolsMs: a console.table nobody renders takes 0 ms (measured on Edge 159, Firefox 159); open DevTools, or an automation
 // client listening to the console (Playwright on Edge and WebKit), take 2-5 ms. The fastest of five, so a busy moment does not
@@ -160,6 +202,7 @@ export async function load({ endpoint = '', frame = null } = {}) {
   // busy desktop (measured). get() right after load() waits for the rest of those 3 s at most, a later get() not at all.
   const privacy = settle(incognito(frame).catch(() => null), 3000);
   const input = watchInput();
+  let fonts;
   // From the server, as Fingerprint's npm agent downloads its code: bundlers leave these imports alone.
   const [FP, BotD] = await Promise.all([import(/* @vite-ignore */ /* webpackIgnore: true */ endpoint + '/fp.esm.js'), import(/* @vite-ignore */ /* webpackIgnore: true */ endpoint + '/botd.esm.js')]);
   const [fp, botd] = await Promise.all([FP.load({ monitoring: false }), BotD.load({ monitoring: false })]);
@@ -168,6 +211,8 @@ export async function load({ endpoint = '', frame = null } = {}) {
       const [{ components }, idbToken, isIncognito] = await Promise.all([fp.get(), idb('readonly', s => s.get(KEY)), privacy]);
       const phone = phoneScreen();
       if (phone) components.phoneScreen = { value: phone };
+      fonts ??= moreFonts() ?? null;
+      if (fonts) components.moreFonts = { value: fonts };
       const stored = [lsGet(), idbToken].filter(t => typeof t === 'string');
       const checks = { devtoolsMs: devtoolsMs(), canvasNoise: canvasNoise(), overridden: overridden(), input };
       // Send only hashes for large values the server never reads; keep FingerprintJS's reused components untouched.
