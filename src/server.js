@@ -214,6 +214,8 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
       try { requestUrl = new URL(req.url, 'http://x'); } catch { json(400, { error: 'invalid_request', message: 'invalid path' }); return; }
       if (req.url.startsWith('//')) { json(400, { error: 'invalid_request', message: 'invalid path' }); return; }
       const pathname = requestUrl.pathname;
+      // For a container or an uptime monitor: 200 while the database answers, else the 500 below.
+      if (req.method === 'GET' && pathname === '/health') { await store.visitor(''); json(200, { status: 'ok' }); return; }
       if (req.method === 'POST' && pathname === '/identify') {
         const forwarded = hops && typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',').map(value => value.trim()).filter(Boolean) : [];
         const ip = forwarded.length ? forwarded[Math.max(0, forwarded.length - hops)] : (req.socket.fpRemoteAddress ?? req.socket.remoteAddress ?? null);
@@ -421,6 +423,9 @@ async function main() {
     oldTokenSecret: process.env.TOKEN_SECRET_OLD || null, fullUrl: process.env.FULL_URL === '1', retentionDays: process.env.RETENTION_DAYS ? Number(process.env.RETENTION_DAYS) : undefined, matchLinkedId: process.env.MATCH_LINKED_ID === '1' });
   const { url } = await app.listen(Number(process.env.PORT || (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');
   console.log('visitorprint listening on ' + url);
+  // docker stop sends SIGTERM, which Node as a container's first process ignores without a handler.
+  // ponytail: a request still running is cut off; wait for it here if deploys lose visits.
+  for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, async () => { await app.close(); await store.close(); process.exit(); });
 }
 
 if (import.meta.main) main().catch(error => { console.error('visitorprint: ' + error.message); process.exit(1); });

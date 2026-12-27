@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { connect as tlsConnect } from 'node:tls';
 import { request, createServer as createHttpServer } from 'node:http';
@@ -451,4 +451,30 @@ test('TLS: a connection that never finishes its request is closed', { timeout: 2
     const half = tlsConnect({ port, host: '127.0.0.1', ca: cert, servername: 'localhost' }, () => half.write('POST /identify HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{'));
     await Promise.all([raw, half].map(socket => { socket.on('error', () => {}); socket.resume(); return new Promise(resolve => socket.on('close', resolve)); }));
   } finally { await app.close(); store.close(); }
+});
+
+test('GET /health answers 200 while the database does', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey });
+  const log = t.mock.method(console, 'error', () => {});
+  try {
+    const { url } = await app.listen();
+    const healthy = await call(url + '/health');
+    assert.deepEqual([healthy.status, healthy.body, healthy.headers['cache-control']], [200, '{"status":"ok"}', 'no-store']);
+    store.visitor = async () => { throw new Error('database down'); };
+    assert.equal((await call(url + '/health')).status, 500);
+    assert.match(log.mock.calls[0].arguments[0], /^GET \/health: Error: database down/);
+  } finally { await app.close(); store.close(); }
+});
+
+test('the command closes its database and exits 0 on SIGTERM', { skip: process.platform === 'win32' && 'no SIGTERM on Windows', timeout: 20000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'visitorprint-stop-'));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../src/server.js', import.meta.url))], { cwd: dir, env: { PATH: process.env.PATH, HOST: '127.0.0.1', PORT: '0', TOKEN_SECRET: 's', API_KEY: 'k' }, stdio: ['ignore', 'pipe', 'inherit'] });
+  try {
+    await once(child.stdout, 'data');
+    assert.equal(existsSync(join(dir, 'visitorprint.db-wal')), true);
+    child.kill('SIGTERM');
+    assert.deepEqual(await once(child, 'exit'), [0, null]);
+    assert.equal(existsSync(join(dir, 'visitorprint.db-wal')), false, 'a closed SQLite database leaves no -wal file');
+  } finally { child.kill('SIGKILL'); rmSync(dir, { recursive: true, force: true }); }
 });

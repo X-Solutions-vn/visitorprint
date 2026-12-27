@@ -33,6 +33,19 @@ app.use('/fp', fp.handler);                       // Express, before any body pa
 Mounted, the backend's server owns the connections, so the server cannot read the TLS ClientHello itself: JA4 comes only from
 fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0f` come from `visitorprint/server` as well.
 
+Or in a container (runs as the user `node`, uid 1000; the database is in `/data`):
+
+```sh
+docker build -t visitorprint .
+docker run -d --restart unless-stopped -p 8080:8080 -v visitorprint:/data -e TOKEN_SECRET=change-me -e API_KEY=change-me visitorprint
+```
+
+Behind a reverse proxy add `-e TRUST_PROXY=1`. For TLS mount the PEM files (readable by uid 1000), set `TLS_KEY` and `TLS_CERT` to their paths in
+the container and publish 8443. With `DATABASE_URL` no volume is needed.
+
+`GET /health` needs no key and answers `200` while the database answers, `500` or nothing in time otherwise. The image's `HEALTHCHECK` asks it;
+point an uptime monitor or load balancer at it as well. It does not test writing, so a full disk does not show there.
+
 | Variable | Meaning |
 | --- | --- |
 | `TOKEN_SECRET` (required) | HMAC key for the visitor token stored in the browser and for device IDs; to change it see `TOKEN_SECRET_OLD` |
@@ -515,6 +528,8 @@ mounted under a path of a backend's own server, every client call against it wit
 rotation and the webhook's signature. Not part of `npm test`, the package was also installed from `npm pack` into an empty
 project: `npx visitorprint` served and identified, a strict TypeScript project type-checked against the shipped types, and esbuild
 and Vite bundled the agent leaving its two imports from the server alone.
+`.github/workflows/ci.yml` runs all but the browser, fingerproxy and p0f tests on Linux with Postgres 18 on every push to `main` and every pull request, builds the
+image, waits for its container to be healthy and stops it. Run `npm test` on a PC with Edge before a release: a CI machine has no GPU.
 `sdk/check` holds the checks of the app libraries, run by hand: `Probe.java` with `AndroidManifest.xml` as an app built with
 Gradle 9.9 and the Android Gradle plugin 9.5 that takes the library from Maven, or on an Android phone in Termux (or run
 there outside an app, with a made-up Android ID), and `Probe.swift` as an app that takes the Swift package as a dependency
