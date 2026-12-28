@@ -1,7 +1,7 @@
 // Check for the visitorprint Android library (sdk/android) on an Android phone, as an installed app or outside one.
 // As an app taking the library from Maven, as a customer's app would: publish it (`./gradlew publishToMavenLocal` in
 // sdk/android), then an application module (com.android.application) with this file as a source,
-// implementation("vn.xsolutions.visitorprint:visitorprint:0.1.1"), mavenLocal() among its repositories and AndroidManifest.xml from here without
+// implementation("vn.xsolutions.visitorprint:visitorprint:0.1.2"), mavenLocal() among its repositories and AndroidManifest.xml from here without
 // its uses-permission line (the library's manifest brings INTERNET). With the server reachable from the phone
 // (adb reverse tcp:8080 tcp:8080):
 //   adb install app-debug.apk

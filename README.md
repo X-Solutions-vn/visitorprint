@@ -14,14 +14,14 @@ and an Android phone (Android 11: Chrome 159 and Mi Browser).
 ## Run
 
 ```sh
-npm install git+https://github.com/X-Solutions-vn/visitorprint.git#v0.1.1   # or, in a checkout: npm install
+npm install git+https://github.com/X-Solutions-vn/visitorprint.git#v0.1.2   # or, in a checkout: npm install
 # Once: two random secrets in .env. Keep the file and keep it out of git: a new TOKEN_SECRET voids every visitor ID stored in a browser.
 node -p "['TOKEN_SECRET', 'API_KEY'].map(name => name + '=' + require('crypto').randomBytes(32).toString('hex')).join('\n')" > .env
 TLS_KEY=key.pem TLS_CERT=cert.pem \
 node --env-file=.env node_modules/visitorprint/src/server.js   # in a checkout: src/server.js; https://0.0.0.0:8443, demo page at /
 ```
 
-With the variables already in the environment, `npx visitorprint` starts it too. `#v0.1.1` keeps you on that release; a commit in its place works as
+With the variables already in the environment, `npx visitorprint` starts it too. `#v0.1.2` keeps you on that release; a commit in its place works as
 well, and without it you get the newest `main`.
 
 Or start it inside a Node backend (an ES module, or CommonJS with `require('visitorprint/server')`), with the variables below as
@@ -41,7 +41,7 @@ memory, so lower it as far as the backend's uploads allow (`listen` uses 30 s). 
 Or in a container (runs as the user `node`, uid 1000; the database is in `/data`):
 
 ```sh
-docker run -d --restart unless-stopped -p 8080:8080 -v visitorprint:/data --env-file .env ghcr.io/x-solutions-vn/visitorprint:0.1.1   # .env as above
+docker run -d --restart unless-stopped -p 8080:8080 -v visitorprint:/data --env-file .env ghcr.io/x-solutions-vn/visitorprint:0.1.2   # .env as above
 ```
 
 The image is for amd64 and arm64. To build it yourself: `docker build -t visitorprint .` in a checkout.
@@ -143,22 +143,22 @@ TypeScript types.
 An app is identified by the IDs its platform keeps for it. Two libraries send them, without dependencies: one for Android
 (API 21 and later, `sdk/android`) and one for iOS (15 and later, the Swift package at the repository's root).
 
-Android: download [visitorprint-0.1.1.aar](https://github.com/X-Solutions-vn/visitorprint/releases/download/v0.1.1/visitorprint-0.1.1.aar) into the
+Android: download [visitorprint-0.1.2.aar](https://github.com/X-Solutions-vn/visitorprint/releases/download/v0.1.2/visitorprint-0.1.2.aar) into the
 `libs` folder of the app's module and add it there; its manifest brings the `INTERNET` permission.
 
 ```kotlin
-dependencies { implementation(files("libs/visitorprint-0.1.1.aar")) }
+dependencies { implementation(files("libs/visitorprint-0.1.2.aar")) }
 ```
 
 To take it from Maven instead, publish it with `./gradlew publishToMavenLocal` in `sdk/android` (or `publish` with a repository of your own added to
-`build.gradle.kts`) and depend on `vn.xsolutions.visitorprint:visitorprint:0.1.1`.
+`build.gradle.kts`) and depend on `vn.xsolutions.visitorprint:visitorprint:0.1.2`.
 
 ```java
 VisitorPrint.Result r = VisitorPrint.identify(context, "https://your-site.example", "order-42"); // off the main thread
 ```
 
 iOS: in Xcode, File > Add Package Dependencies with this repository's URL; in a package,
-`.package(url: "https://github.com/X-Solutions-vn/visitorprint.git", exact: "0.1.1")` and `.product(name: "VisitorPrint", package: "visitorprint")`.
+`.package(url: "https://github.com/X-Solutions-vn/visitorprint.git", exact: "0.1.2")` and `.product(name: "VisitorPrint", package: "visitorprint")`.
 
 ```swift
 import VisitorPrint
