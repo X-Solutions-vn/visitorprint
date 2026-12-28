@@ -254,6 +254,18 @@ test('input counts: real mouse and keyboard input, and events a page script disp
   assert.deepEqual(rest, { clicks: 1, keys: 3, touches: 0, synthetic: 5 });
 });
 
+test('an endpoint that ends in a slash still reaches the server', async () => {
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  const first = await visit(ctx);
+  const p = await ctx.newPage();
+  await p.goto(base + '/agent.js');
+  for (const endpoint of ['/', base + '/', base + '//']) {
+    const { visitorId } = await p.evaluate(async endpoint => (await (await import('/agent.js')).load({ endpoint })).get(), endpoint);
+    assert.equal(visitorId, first.visitorId, endpoint);
+  }
+  await ctx.close();
+});
+
 test('non-automated browser is not flagged as bot', async () => {
   const ctx = await human.newContext({ ignoreHTTPSErrors: true, userAgent: UA });
   const r = await visit(ctx);

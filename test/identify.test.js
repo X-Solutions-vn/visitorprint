@@ -403,6 +403,13 @@ test('identify stores, reuses, matches and validates visitors', async () => {
     assert.equal(bounds.event.url.length, 2048);
     assert.equal(bounds.event.linkedId.length, 256);
     assert.equal(bounds.event.tag, null);
+    // 100 levels are kept, 101 are not: some 3,000 made JSON.stringify of the whole event overflow the stack.
+    const nested = levels => { let tag = {}; for (let i = 1; i < levels; i++) tag = { a: tag }; return tag; };
+    for (const [levels, kept] of [[100, true], [101, false], [2500, false]]) {
+      const tag = nested(levels);
+      const deep = await identify({ store, body: { components: {}, tag }, tokenSecret: secret, now: now + 6 });
+      assert.deepEqual(deep.event.tag, kept ? tag : null, levels + ' levels');
+    }
     assert.equal(bounds.event.ip, null);
     assert.equal(bounds.event.ja4, null);
     assert.equal(bounds.event.userAgent, null);

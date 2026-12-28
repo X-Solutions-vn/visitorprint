@@ -58,7 +58,7 @@ public final class VisitorPrint {
       JSONObject device = new JSONObject().putOpt("mediaDrmId", mediaDrmId()).putOpt("androidId", androidId);
       JSONObject body = new JSONObject().put("components", new JSONObject()).put("device", device).putOpt("linkedId", linkedId);
       if (tokenFile.exists()) body.put("stored", new JSONArray().put(read(new FileInputStream(tokenFile))));
-      HttpURLConnection connection = (HttpURLConnection) new URL(endpoint + "/identify").openConnection();
+      HttpURLConnection connection = (HttpURLConnection) new URL(endpoint.replaceAll("/+$", "") + "/identify").openConnection();
       try {
         connection.setRequestMethod("POST");
         connection.setRequestProperty("content-type", "application/json");

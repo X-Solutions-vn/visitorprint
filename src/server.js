@@ -108,12 +108,16 @@ function rateLimiter(limit, windowMs = 60000) {
 const WEBHOOK_DELAYS = [1000, 5000, 30000, 300000, 3600000];
 // Longer than one 10 s attempt, so another process can take over after a crash.
 const WEBHOOK_LEASE = 60000;
+// Sent right after their visit, at most this many at once, so a receiver that hangs cannot use up the server's connections.
+// ponytail: past it an event waits out its lease, then the timer sends it. Store it as due at once if bursts need to be faster.
+const WEBHOOK_DIRECT = 100;
 async function sendWebhook(store, { url, secret }, event, tries, closed) {
   let reason = null;
   try {
     const body = JSON.stringify(event);
     const signature = signWebhook(body, secret);
-    const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'fpjs-event-signature': signature }, body, signal: AbortSignal.timeout(10000) });
+    // A redirect counts as a failure: following a 301, 302 or 303 would drop the event and ask with an empty GET.
+    const response = await fetch(url, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/json', 'fpjs-event-signature': signature }, body, signal: AbortSignal.timeout(10000) });
     const status = response.status;
     await response.body?.cancel().catch(() => {});
     if (!response.ok) reason = 'HTTP ' + status;
@@ -123,6 +127,10 @@ async function sendWebhook(store, { url, secret }, event, tries, closed) {
   catch (error) { if (!closed()) console.error('webhook: ' + error.message); return; }
   if (due === null && reason !== null) console.error('webhook: event ' + event.requestId + ' not delivered: ' + reason);
 }
+
+// A proxy may add the client's port to its X-Forwarded-For entry (Azure Application Gateway): 203.0.113.9:5000 or
+// [2001:db8::1]:5000. It differs per connection, so it would hide the network and the rate limit.
+const withoutPort = entry => entry.replace(/^(?:\[(.+)\]|([\d.]+))(?::\d+)?$/, '$1$2');
 
 // Static files: brotli or gzip when the browser takes it, compressed once per version of each file and off the main thread
 // (brotli's best level takes 0.1 s on fp.esm.js), with an ETag per version and coding, so a returning page costs a 304.
@@ -177,6 +185,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
   const rawSockets = new Set();
   let closed = false;
   let webhookTick = false;
+  let webhookDirect = 0;
   let retentionTick = false;
   const webhookTimer = webhook ? setInterval(async () => {
     if (webhookTick || closed) return;
@@ -214,11 +223,13 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
       try { requestUrl = new URL(req.url, 'http://x'); } catch { json(400, { error: 'invalid_request', message: 'invalid path' }); return; }
       if (req.url.startsWith('//')) { json(400, { error: 'invalid_request', message: 'invalid path' }); return; }
       const pathname = requestUrl.pathname;
+      // Uptime monitors and link checkers may ask with HEAD; Node leaves the body out.
+      const get = req.method === 'GET' || req.method === 'HEAD';
       // For a container or an uptime monitor: 200 while the database answers, else the 500 below.
-      if (req.method === 'GET' && pathname === '/health') { await store.visitor(''); json(200, { status: 'ok' }); return; }
+      if (get && pathname === '/health') { await store.visitor(''); json(200, { status: 'ok' }); return; }
       if (req.method === 'POST' && pathname === '/identify') {
         const forwarded = hops && typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',').map(value => value.trim()).filter(Boolean) : [];
-        const ip = forwarded.length ? forwarded[Math.max(0, forwarded.length - hops)] : (req.socket.fpRemoteAddress ?? req.socket.remoteAddress ?? null);
+        const ip = forwarded.length ? withoutPort(forwarded[Math.max(0, forwarded.length - hops)]) : (req.socket.fpRemoteAddress ?? req.socket.remoteAddress ?? null);
         if (allow && !allow(ip)) { json(429, { error: 'too_many_requests' }, { 'retry-after': '60' }); return; }
         const read = await readJson(req, 262144, json);
         if (!read) return;
@@ -243,10 +254,13 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         const response = { requestId: result.event.requestId, visitorId: result.event.visitorId, visitorFound: result.event.visitorFound, confidence: result.event.confidence, token: result.visitorToken };
         if (sealKey) response.sealedResult = seal(result.event, sealKey);
         // fingerproxy only serves TLS (yet reports X-Forwarded-Proto: http for HTTP/1.1 clients); other proxies say so themselves.
-        const secure = tls || fingerproxy || (hops > 0 && /(^|,)\s*https\s*$/i.test(String(req.headers['x-forwarded-proto'] ?? '')));
+        const secure = req.socket.encrypted || fingerproxy || (hops > 0 && /(^|,)\s*https\s*$/i.test(String(req.headers['x-forwarded-proto'] ?? '')));
         const headers = { 'set-cookie': cookieName + '=' + encodeURIComponent(result.visitorToken) + '; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax' + (secure ? '; Secure' : '') };
         json(200, response, headers);
-        if (webhook) sendWebhook(store, webhook, result.event, 0, () => closed);
+        if (webhook && webhookDirect < WEBHOOK_DIRECT) {
+          webhookDirect++;
+          sendWebhook(store, webhook, result.event, 0, () => closed).finally(() => { webhookDirect--; });
+        }
         return;
       }
       const api = /^\/(events|visitors)\/(.+)$/.exec(pathname);
@@ -303,7 +317,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         const main = require.resolve(pkg);
         staticFiles[pathname] = [join(dirname(main), pathname.slice(1)), 'text/javascript; charset=utf-8'];
       }
-      if (req.method === 'GET' && staticFiles[pathname]) {
+      if (get && staticFiles[pathname]) {
         try {
           const [file, type] = staticFiles[pathname];
           const entry = pack(file, await readFile(file));

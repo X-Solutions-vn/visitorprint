@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { connect as tlsConnect } from 'node:tls';
 import { request, createServer as createHttpServer } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { request as httpsRequest, createServer as createHttpsServer } from 'node:https';
 import { connect } from 'node:net';
 import { createHmac, randomBytes } from 'node:crypto';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
@@ -172,7 +172,8 @@ test('Server API: update an event, search events, delete a visitor', async t => 
   assert.deepEqual(await api('/events/' + a.requestId, 'PUT', { linkedId: 'order-2', tag: { note: 'chargeback' }, suspect: true }), { status: 200, json: {} });
   const updated = store.getEvent(a.requestId);
   assert.deepEqual([updated.linkedId, updated.tag, updated.suspect], ['order-2', { note: 'chargeback' }, true]);
-  for (const bad of ['{', '[]', '{}', { linkedId: 5 }, { suspect: 'yes' }, { tag: [1] }, { other: 1 }, { linkedId: 'x'.repeat(257) }])
+  const deepTag = '{"tag":{"a":' + '['.repeat(5000) + ']'.repeat(5000) + '}}';
+  for (const bad of ['{', '[]', '{}', { linkedId: 5 }, { suspect: 'yes' }, { tag: [1] }, { other: 1 }, { linkedId: 'x'.repeat(257) }, deepTag])
     assert.deepEqual(await api('/events/' + a.requestId, 'PUT', bad), { status: 400, json: { error: 'invalid_request', message: 'request body is not valid' } }, JSON.stringify(bad));
   assert.deepEqual(await api('/events/missing', 'PUT', { suspect: true }), { status: 404, json: { error: 'not_found' } });
   store.saveEvent({ ...store.getEvent(c.requestId), requestId: 'old', timestamp: Date.now() - 11 * 86400000 });
@@ -317,6 +318,100 @@ test('webhook retries failed deliveries and logs once after final failure', asyn
   assert.deepEqual(await store.dueWebhooks(Number.MAX_SAFE_INTEGER, 0, 100), []);
   assert.equal(log.mock.calls.length, 0);
   assert.ok(event);
+});
+
+test('webhook: a redirect is a failed delivery, not followed', async t => {
+  const seen = [];
+  const receiver = createHttpServer((req, res) => {
+    seen.push(req.method + ' ' + req.url);
+    req.resume();
+    res.writeHead(seen.length === 1 ? 302 : 200, { location: '/moved' }).end();
+  });
+  await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => receiver.close(resolve)));
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, webhook: { url: 'http://127.0.0.1:' + receiver.address().port + '/hook', secret: 'hook-secret' } });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  assert.equal((await call(url + '/identify', { method: 'POST', data: JSON.stringify(fixture) })).status, 200);
+  for (let i = 0; i < 500 && seen.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(seen, ['POST /hook', 'POST /hook'], 'sent again after 1 s, to the same address');
+});
+
+test('webhook: at most 100 direct deliveries at once, the timer sends the rest', async t => {
+  const waiting = [];
+  const received = [];
+  let hang = true;
+  const receiver = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => { received.push(JSON.parse(Buffer.concat(chunks).toString()).requestId); if (hang) waiting.push(res); else res.end(); });
+  });
+  await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
+  const store = openStore(':memory:');
+  const settled = t.mock.method(store, 'setWebhook');
+  const app = createServer({ store, tokenSecret: secret, apiKey, webhook: { url: 'http://127.0.0.1:' + receiver.address().port, secret: 'hook-secret' } });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); receiver.closeAllConnections(); await new Promise(resolve => receiver.close(resolve)); store.close(); });
+  const until = async ready => { for (let i = 0; i < 500 && !ready(); i++) await new Promise(resolve => setTimeout(resolve, 10)); };
+  const visit = async () => JSON.parse((await call(url + '/identify', { method: 'POST', data: '{"components":{}}' })).body).requestId;
+  const ids = [];
+  for (let i = 0; i < 130; i++) ids.push(await visit());
+  await until(() => received.length >= 100);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(received.length, 100, 'the receiver hangs: no more than 100 connections');
+  hang = false;
+  for (const res of waiting) res.end();
+  await until(() => settled.mock.callCount() === 100);
+  ids.push(await visit());
+  await until(() => settled.mock.callCount() === 101);
+  assert.equal(received.at(-1), ids.at(-1), 'a free place is used again');
+  // The other 30 are stored as pending; their lease is cut short here.
+  assert.equal((await store.dueWebhooks(Number.MAX_SAFE_INTEGER, 0, 1000)).length, 30);
+  await until(() => received.length >= 131);
+  assert.deepEqual(received.toSorted(), ids.toSorted(), 'every event once');
+});
+
+test('X-Forwarded-For entries with a port: the port is no part of the address', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: 1, rateLimit: 5 });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  const from = entry => call(url + '/identify', { method: 'POST', headers: { 'user-agent': fixture.botd.userAgent.value, 'x-forwarded-for': '10.9.9.9:1, ' + entry }, data: JSON.stringify(fixture) });
+  const visitors = new Set();
+  for (let port = 5000; port < 5005; port++) {
+    const { requestId, visitorId } = JSON.parse((await from('203.0.113.9:' + port)).body);
+    visitors.add(visitorId);
+    assert.deepEqual([store.getEvent(requestId).ip, store.getEvent(requestId).ipPrefix], ['203.0.113.9', '203.0.113']);
+  }
+  assert.equal(visitors.size, 1, 'one browser without its stored ID, each time from another port');
+  assert.equal((await from('203.0.113.9:5005')).status, 429, 'one address for the rate limit too');
+  for (const [entry, ip] of [['[2001:db8::1]:5000', '2001:db8::1'], ['[2001:db8::1]', '2001:db8::1'], ['2001:db8::1', '2001:db8::1'], ['2001:db8:1::5000', '2001:db8:1::5000'], ['::ffff:198.51.100.7', '::ffff:198.51.100.7'], ['198.51.100.8', '198.51.100.8']])
+    assert.equal(store.getEvent(JSON.parse((await from(entry)).body).requestId).ip, ip, entry);
+});
+
+test('the handler in a backend with its own HTTPS sets a Secure cookie, over plain HTTP it does not', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey });
+  const backends = [createHttpsServer({ key, cert }, app.handler), createHttpServer(app.handler)];
+  t.after(async () => { for (const backend of backends) await new Promise(resolve => backend.close(resolve)); await app.close(); store.close(); });
+  for (const [backend, secure] of [[backends[0], true], [backends[1], false]]) {
+    await new Promise(resolve => backend.listen(0, '127.0.0.1', resolve));
+    const { headers } = await call((secure ? 'https' : 'http') + '://127.0.0.1:' + backend.address().port + '/identify', { method: 'POST', secure, data: '{"components":{}}' });
+    assert.equal(/; Secure$/.test(headers['set-cookie'][0]), secure, headers['set-cookie'][0]);
+  }
+});
+
+test('HEAD answers like GET, without the body', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  for (const path of ['/health', '/', '/agent.js', '/fp.esm.js']) {
+    const [head, get] = [await call(url + path, { method: 'HEAD' }), await call(url + path)];
+    assert.deepEqual([head.status, head.body, head.headers['content-type'], head.headers.etag], [200, '', get.headers['content-type'], get.headers.etag], path);
+  }
+  assert.equal((await call(url + '/identify', { method: 'HEAD' })).status, 404);
 });
 
 test('pending webhook survives server restart on file database', async t => {

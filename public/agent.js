@@ -198,6 +198,7 @@ function lsSet(value) { try { localStorage.setItem(KEY, value); } catch {} }
 // region, ...) are ignored. frame: URL of public/frame.html on another site (another registrable domain, HTTPS) to detect
 // Chromium incognito.
 export async function load({ endpoint = '', frame = null } = {}) {
+  endpoint = endpoint.replace(/\/+$/, ''); // '/' + '/identify' would name another host
   // Started first and given 3 s from here: a frame from another site needs a new renderer process, which took up to 2 s on a
   // busy desktop (measured). get() right after load() waits for the rest of those 3 s at most, a later get() not at all.
   const privacy = settle(incognito(frame).catch(() => null), 3000);

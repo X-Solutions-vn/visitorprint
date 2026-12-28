@@ -76,10 +76,12 @@ export function deviceKey(device, secret, kinds = DEVICE_IDS) {
   return null;
 }
 
-// A tag (identify body, PUT /events/:id): a plain object up to 16 KB of JSON, else null.
+// A tag (identify body, PUT /events/:id): a plain object up to 16 KB of JSON and 100 levels deep, else null. 16 KB hold
+// thousands of levels, too many for JSON.stringify once the tag is part of an event.
+const shallow = (value, levels) => value === null || typeof value !== 'object' || (levels > 0 && Object.values(value).every(inner => shallow(inner, levels - 1)));
 export function plainTag(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value) || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) return null;
-  try { return JSON.stringify(value).length <= 16384 ? value : null; } catch { return null; }
+  try { return JSON.stringify(value).length <= 16384 && shallow(value, 100) ? value : null; } catch { return null; }
 }
 
 // Velocity in Fingerprint's shape: counts over the last 5 minutes, hour and day, this event included

@@ -43,7 +43,7 @@ docker run -d --restart unless-stopped -p 8080:8080 -v visitorprint:/data -e TOK
 Behind a reverse proxy add `-e TRUST_PROXY=1`. For TLS mount the PEM files (readable by uid 1000), set `TLS_KEY` and `TLS_CERT` to their paths in
 the container and publish 8443. With `DATABASE_URL` no volume is needed.
 
-`GET /health` needs no key and answers `200` while the database answers, `500` or nothing in time otherwise. The image's `HEALTHCHECK` asks it;
+`GET /health` (or `HEAD`) needs no key and answers `200` while the database answers, `500` or nothing in time otherwise. The image's `HEALTHCHECK` asks it;
 point an uptime monitor or load balancer at it as well. It does not test writing, so a full disk does not show there.
 
 | Variable | Meaning |
@@ -53,9 +53,9 @@ point an uptime monitor or load balancer at it as well. It does not test writing
 | `FULL_URL=1` | keep the query and fragment of page URLs in events; by default they are cut because they can hold reset tokens or e-mail addresses |
 | `API_KEY` (required) | value of the `Auth-API-Key` header for the Server API |
 | `TLS_KEY`, `TLS_CERT` | PEM files. With TLS the server reads the ClientHello itself and records JA4; without it, plain HTTP on 8080 |
-| `SEAL_KEY` | base64 32-byte AES key: the browser gets an encrypted `sealedResult` (Fingerprint Pro format) |
-| `WEBHOOK_URL`, `WEBHOOK_SECRET` | POST every event, signed `fpjs-event-signature: v1=<hmac-sha256>`; a delivery that fails (no 2xx within 10 s) is retried after 1 s, 5 s, 30 s, 5 min and 1 h, then logged. Pending deliveries are kept in the database, so a restart does not lose them; one can arrive twice, so ignore a `requestId` you already have |
-| `TRUST_PROXY=n` | `n` reverse proxies sit in front: the client IP is the `n`-th `X-Forwarded-For` entry from the right (1 behind Cloudflare or a cloudflared tunnel) |
+| `SEAL_KEY` | base64 32-byte AES key: the browser gets an encrypted `sealedResult`; open it with `unsealEventsResponse` from this package (see Use). Encrypted as Fingerprint Pro does it but marked with another header, so Fingerprint's own SDKs refuse it |
+| `WEBHOOK_URL`, `WEBHOOK_SECRET` | POST every event, signed `fpjs-event-signature: v1=<hmac-sha256>`; a delivery that fails (no 2xx within 10 s; a redirect is not followed and counts as failed) is retried after 1 s, 5 s, 30 s, 5 min and 1 h, then logged. While 100 deliveries are still waiting for an answer, further events are sent a minute later, up to 100 at a time. Pending deliveries are kept in the database, so a restart does not lose them; one can arrive twice, so ignore a `requestId` you already have |
+| `TRUST_PROXY=n` | `n` reverse proxies sit in front: the client IP is the `n`-th `X-Forwarded-For` entry from the right (1 behind Cloudflare or a cloudflared tunnel); a port in the entry (`203.0.113.9:5000`) is dropped |
 | `FINGERPROXY=1` | behind fingerproxy: JA4 from `X-JA4-Fingerprint`, HTTP/2 fingerprint from `X-HTTP2-Fingerprint` (implies one proxy) |
 | `JA4_HEADER` | with `TRUST_PROXY`, the header the edge puts the client's JA4 in; name only one the edge always overwrites (see Network signals). Unset: no JA4 header is read |
 | `GEO_DB` | comma-separated MaxMind-format `.mmdb` files: GeoLite2-ASN + GeoLite2-Country or -City, or the free [DB-IP Lite](https://db-ip.com/db/lite.php) ASN + Country (CC-BY-4.0, credit DB-IP); optionally GeoIP2-Anonymous-IP |
@@ -71,7 +71,7 @@ point an uptime monitor or load balancer at it as well. It does not test writing
 
 A value the server cannot use (`RATE_LIMIT=abc`, `RETENTION_DAYS=7d`, `TLS_KEY` without `TLS_CERT`, a `SEAL_KEY` of another length) stops it at start with a message that names it; `createServer` throws a `TypeError`. A request that fails inside the server is answered `500`, and its reason goes to stderr.
 
-Until now, events were kept without this variable: upgrading deletes events older than 90 days at the first start unless `RETENTION_DAYS` is set. A visitor ID, its first and last visit, HMACs of its device IDs and hashes of its last hardware signals (see `hardwareChangedAt`) are kept for a year after its last visit (longer if `RETENTION_DAYS` is), so a returning browser or app keeps its `visitorId`.
+Versions before `RETENTION_DAYS` existed kept all events: the first start after upgrading from one deletes those older than 90 days unless `RETENTION_DAYS` is set. A visitor ID, its first and last visit, HMACs of its device IDs and hashes of its last hardware signals (see `hardwareChangedAt`) are kept for a year after its last visit (longer if `RETENTION_DAYS` is), so a returning browser or app keeps its `visitorId`.
 
 A SQLite file from an older version keeps its 4 KB pages (one Edge visit event measured 4,370 bytes per event against 3,013 with 8 KB) and still holds data deleted before the upgrade. To convert it once, stop the server, back up the file and run:
 
@@ -217,8 +217,8 @@ The event holds `firstSeenAt` and `lastSeenAt` (Unix ms of the visitor’s first
 `tampering` (BotD missing, UA header differs from the browser, a browser UA over a TLS client that offers no ALPN, platform
 mismatch, HTTP/2 stack of another browser than the UA claims; an iPhone showing the desktop site and iPadOS Safari send a
 Mac User-Agent and pass), the Smart signals below, `linkedId`, `tag`, `suspect` (once set through the API) and the hashed
-signals. Decrypt a sealed result with `unseal()` from `src/seal.js` (accepts several keys for rotation) and check webhooks
-with `verifyWebhook()`.
+signals. Decrypt a sealed result with `unsealEventsResponse` (accepts several keys for rotation) and check webhooks
+with `isValidWebhookSignature`, both from `visitorprint` (see the example above).
 
 The write and search calls follow Fingerprint's Server API v3:
 
@@ -228,7 +228,7 @@ The write and search calls follow Fingerprint's Server API v3:
   `incognito`, `privacy_settings`, `ip_blocklist`, `datacenter`, `developer_tools` and `proxy` (events without that signal
   are left out). Newest first; the answer's `paginationKey` is the next page's `pagination_key`. A bad parameter gets
   `400 {"error":"invalid_request","message":…}` with Fingerprint's message (`invalid limit`, `invalid ip address`, …). A path that cannot be decoded gets `400 invalid_request`.
-- `PUT /events/<requestId>` with any of `linkedId` (up to 256 characters), `tag` (an object, up to 16 KB) and `suspect`
+- `PUT /events/<requestId>` with any of `linkedId` (up to 256 characters), `tag` (an object, up to 16 KB and 100 levels deep) and `suspect`
   (a boolean, for the `suspect` filter) changes an event up to 10 days old: `200 {}`; another key or type `400`; an unknown
   or older event `404`.
 - `DELETE /visitors/<visitorId>` deletes the visitor with its events and device IDs (`200 {}` also when its events were already purged, `404` when there is none). The token then names no visitor.
