@@ -2,7 +2,7 @@
   "name": "visitorprint",
   "version": "0.1.0",
   "description": "Self-hosted FingerprintJS Pro-style visitor identification",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "SEE LICENSE IN NOTICE",
   "type": "module",
   "private": true,
   "exports": {
@@ -24,7 +24,8 @@
   },
   "files": [
     "src",
-    "public"
+    "public",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=26"

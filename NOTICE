@@ -1,0 +1,9 @@
+visitorprint is under the MIT License (see LICENSE), except:
+
+- src/ja4plus.js computes JA4H and JA4T, parts of FoxIO's JA4+, under the
+  FoxIO License 1.1, for non-commercial purposes only:
+  https://github.com/FoxIO-LLC/ja4/blob/main/LICENSE
+- test/fixtures/*.mmdb are test databases of MaxMind, Apache-2.0 or MIT:
+  https://github.com/maxmind/MaxMind-DB
+- test/fixtures/foxio-sigalg-grease.bin is taken from a capture in
+  https://github.com/FoxIO-LLC/ja4

@@ -608,4 +608,4 @@ Not legal advice.
 ## License
 
 [MIT](LICENSE), except `src/ja4plus.js` (JA4H and JA4T, off by default): FoxIO License 1.1, non-commercial use only. To use visitorprint in a paid
-product, leave `JA4PLUS` unset or get a licence from FoxIO. The npm packages it installs are MIT or ISC. Some test data comes from others; `LICENSE` lists it.
+product, leave `JA4PLUS` unset or get a licence from FoxIO. The npm packages it installs are MIT or ISC. Some test data comes from others; [NOTICE](NOTICE) lists it.
