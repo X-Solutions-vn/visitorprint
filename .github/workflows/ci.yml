@@ -26,6 +26,14 @@ jobs:
       - run: node --test $(ls test/*.test.js | grep -v e2e)
         env:
           TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # The runner brings a JDK and the Android SDK. build includes Android lint, which refuses a call newer than minSdk.
+      - run: ./gradlew build publishToMavenLocal
+        working-directory: sdk/android
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 10

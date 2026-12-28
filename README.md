@@ -529,7 +529,8 @@ rotation and the webhook's signature. Not part of `npm test`, the package was al
 project: `npx visitorprint` served and identified, a strict TypeScript project type-checked against the shipped types, and esbuild
 and Vite bundled the agent leaving its two imports from the server alone.
 `.github/workflows/ci.yml` runs all but the browser, fingerproxy and p0f tests on Linux with Postgres 18 on every push to `main` and every pull request, builds the
-image, waits for its container to be healthy and stops it. Run `npm test` on a PC with Edge before a release: a CI machine has no GPU.
+image, waits for its container to be healthy and stops it. It also builds the Android library and publishes it as above; Android lint
+fails that build on a call newer than API 21. Nothing is run on a phone there. Run `npm test` on a PC with Edge before a release: a CI machine has no GPU.
 `sdk/check` holds the checks of the app libraries, run by hand: `Probe.java` with `AndroidManifest.xml` as an app built with
 Gradle 9.9 and the Android Gradle plugin 9.5 that takes the library from Maven, or on an Android phone in Termux (or run
 there outside an app, with a made-up Android ID), and `Probe.swift` as an app that takes the Swift package as a dependency
