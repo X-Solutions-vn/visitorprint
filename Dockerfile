@@ -1,7 +1,7 @@
 FROM node:26-slim
 ENV NODE_ENV=production DB_FILE=/data/visitorprint.db
 WORKDIR /app
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json LICENSE ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY src ./src
 COPY public ./public

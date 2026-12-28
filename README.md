@@ -604,3 +604,8 @@ get consent where required, set a retention period (`RETENTION_DAYS`) and let us
 - Article 14 requires deletion that prevents restoration. SQLite files are covered above; on Postgres, deleted rows stay in files until `VACUUM` reuses the space. Database backups and webhook receivers keep their own copies; delete there too.
 
 Not legal advice.
+
+## License
+
+[MIT](LICENSE), except `src/ja4plus.js` (JA4H and JA4T, off by default): FoxIO License 1.1, non-commercial use only. To use visitorprint in a paid
+product, leave `JA4PLUS` unset or get a licence from FoxIO. The npm packages it installs are MIT or ISC. Some test data comes from others; `LICENSE` lists it.
