@@ -1,0 +1,76 @@
+# Builds what a release offers ready-made: the Android library as a file of the release, the server's image on ghcr.io.
+# Runs when a release is published; by hand for a release that has none yet: gh workflow run release.yml -f tag=v0.1.0
+name: Release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of an existing release, such as v0.1.0
+        required: true
+permissions: {}
+env:
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+  IMAGE: ghcr.io/x-solutions-vn/visitorprint
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - run: ./gradlew build publishToMavenLocal
+        working-directory: sdk/android
+      # Fails when build.gradle.kts has another version than the tag, or when the release has the file: a published one is never replaced.
+      - run: gh release upload "$TAG" ~/.m2/repository/vn/xsolutions/visitorprint/visitorprint/"${TAG#v}"/visitorprint-"${TAG#v}".aar
+        env:
+          GH_TOKEN: ${{ github.token }}
+  # One image per processor, each built and started on a runner of its kind.
+  image:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - run: docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$IMAGE:${TAG#v}-$ARCH" .
+      - name: The container becomes healthy
+        run: |
+          docker run -d --name vp -e TOKEN_SECRET=ci -e API_KEY=ci "$IMAGE:${TAG#v}-$ARCH"
+          timeout 60 sh -c 'until [ "$(docker inspect -f "{{.State.Health.Status}}" vp)" = healthy ]; do sleep 1; done' || { docker logs vp; exit 1; }
+      - run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:${TAG#v}-$ARCH"
+        env:
+          GH_TOKEN: ${{ github.token }}
+  # The tag people pull: Docker picks the image of its processor from it.
+  image-tag:
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:${TAG#v}" "$IMAGE:${TAG#v}-amd64" "$IMAGE:${TAG#v}-arm64"
+        env:
+          GH_TOKEN: ${{ github.token }}

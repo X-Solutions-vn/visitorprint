@@ -32,7 +32,7 @@ Part of the [visitorprint documentation](../README.md).
   checks, the additional fonts and, on phones, the phone screen; the server adds JA4, HTTP/2, header order, IP, ASN, country, IP lists and p0f.
 - The app libraries (see [Apps](../README.md#apps)) send the device ID and the token, none of the other device signals Fingerprint's SDKs
   collect. Nothing is published to npm, Maven Central or a Swift package index: install from this repository (npm and
-  Swift package from its URL or path, the Android library through a Maven repository you publish it to). The Android one ran on
+  Swift package from its URL or path, the Android library as a file of the release or through a Maven repository you publish it to). The Android one ran on
   one phone in an app installed with adb, not from Google Play; the iOS one on one iPhone (ad hoc install) and in the
   Simulator, not installed from the App Store.
 - Smart signals are rules, not Fingerprint's trained models: anti-detect browsers patched in their engine replace no API in

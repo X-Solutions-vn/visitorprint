@@ -40,9 +40,10 @@ fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0
 Or in a container (runs as the user `node`, uid 1000; the database is in `/data`):
 
 ```sh
-docker build -t visitorprint .
-docker run -d --restart unless-stopped -p 8080:8080 -v visitorprint:/data --env-file .env visitorprint   # .env as above
+docker run -d --restart unless-stopped -p 8080:8080 -v visitorprint:/data --env-file .env ghcr.io/x-solutions-vn/visitorprint:0.1.0   # .env as above
 ```
+
+The image is for amd64 and arm64. To build it yourself: `docker build -t visitorprint .` in a checkout.
 
 Behind a reverse proxy add `-e TRUST_PROXY=1`. For TLS mount the PEM files (readable by uid 1000), set `TLS_KEY` and `TLS_CERT` to their paths in
 the container and publish 8443. With `DATABASE_URL` no volume is needed.
@@ -139,12 +140,15 @@ TypeScript types.
 An app is identified by the IDs its platform keeps for it. Two libraries send them, without dependencies: one for Android
 (API 21 and later, `sdk/android`) and one for iOS (15 and later, the Swift package at the repository's root).
 
-Android: publish the library to a Maven repository (`./gradlew publishToMavenLocal` in `sdk/android`, or `publish` with a
-repository of your own added to `build.gradle.kts`) and add it to the app; its manifest brings the `INTERNET` permission.
+Android: download [visitorprint-0.1.0.aar](https://github.com/X-Solutions-vn/visitorprint/releases/download/v0.1.0/visitorprint-0.1.0.aar) into the
+`libs` folder of the app's module and add it there; its manifest brings the `INTERNET` permission.
 
 ```kotlin
-dependencies { implementation("vn.xsolutions.visitorprint:visitorprint:0.1.0") }  // with mavenLocal() (or your repository) in the app's repositories
+dependencies { implementation(files("libs/visitorprint-0.1.0.aar")) }
 ```
+
+To take it from Maven instead, publish it with `./gradlew publishToMavenLocal` in `sdk/android` (or `publish` with a repository of your own added to
+`build.gradle.kts`) and depend on `vn.xsolutions.visitorprint:visitorprint:0.1.0`.
 
 ```java
 VisitorPrint.Result r = VisitorPrint.identify(context, "https://your-site.example", "order-42"); // off the main thread
