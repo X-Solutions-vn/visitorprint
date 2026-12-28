@@ -84,6 +84,10 @@ export function plainTag(value) {
   try { return JSON.stringify(value).length <= 16384 && shallow(value, 100) ? value : null; } catch { return null; }
 }
 
+// Text from request headers, stored with the event: up to 16 KB from a client that wants to fill the disk, a few hundred
+// characters from a browser. Cut only here; matching and the checks read all of it.
+const headerText = value => value?.slice(0, 1024) ?? null;
+
 // Velocity in Fingerprint's shape: counts over the last 5 minutes, hour and day, this event included
 // ({ intervals: { '5m', '1h', '24h' } }; {} when there is nothing to count: no IP, no linkedId, no country database).
 // ponytail: counts read at most VELOCITY_LIMIT earlier events per visitor, IP or linkedId; past that the 5 minutes and hour
@@ -300,16 +304,16 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     hardwareChangedAt: verified && visitor?.hardware && otherHardware(signals, visitor.hardware) ? now : visitor?.hardwareChangedAt ?? null,
     ip: ip ?? null,
     ipPrefix: prefix,
-    ja4: ja4 ?? null,
-    http2: http2 ?? null,
-    headerOrder: headerOrder ?? null,
+    ja4: headerText(ja4),
+    http2: headerText(http2),
+    headerOrder: headerText(headerOrder),
     ja4h: ja4h ?? null,
     ja4t: ja4t ?? null,
     ipInfo: ipInfo ?? null,
     tcp: tcp ?? null,
     vpn: detectVpn(ipInfo, body.components.timezone?.value, now, userAgent, tcp),
     incognito: typeof body.incognito === 'boolean' ? body.incognito : null,
-    userAgent: userAgent ?? null,
+    userAgent: headerText(userAgent),
     // Only a verified visit ties a device ID to its visitor: with a token from a fuzzy match, the next visit with that ID alone would be verified.
     deviceKey: verified ? device : null,
     androidKey: verified ? android : null,

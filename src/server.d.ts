@@ -30,6 +30,8 @@ export interface ServerOptions {
   cookieName?: string;
   /** Identify calls per minute per client IP; default 600, 0 = no limit. */
   rateLimit?: number;
+  /** Identify calls per day per client IP; default 50,000, 0 = no daily limit. Off with rateLimit 0. */
+  dailyLimit?: number;
   highActivity?: number;
   ja4plus?: boolean;
   /** Accept previous visitor tokens and device keys while rotating tokenSecret. */

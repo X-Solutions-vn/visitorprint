@@ -90,17 +90,25 @@ export function searchOptions(params, now = Date.now()) {
   return options;
 }
 
-// Per IP (IPv6 per /64): at most `limit` identify calls per window. In memory, per process.
-// ponytail: fixed window, one Map; several processes each allow the limit. Move it to the edge (or Redis) when scaled out.
-function rateLimiter(limit, windowMs = 60000) {
-  const hits = new Map();
-  let windowStart = 0;
+// Per IP (IPv6 per /64): at most `limit` identify calls per minute and `daily` (0: any number) per day, or one address could
+// fill the disk. Returns 0, or the seconds to wait. In memory, per process.
+// ponytail: fixed windows; several processes each allow the limits. Move it to the edge (or Redis) when scaled out.
+export function rateLimiter(limit, daily = 0) {
+  const minute = { start: 0, hits: new Map() }, day = { start: 0, hits: new Map() };
   return (ip, now = Date.now()) => {
-    if (now - windowStart >= windowMs) { hits.clear(); windowStart = now; }
+    if (now - minute.start >= 60000) {
+      // Only addresses above the daily limit's average per minute are remembered for the day, else every visitor's would be.
+      // The minutes below it are not counted, so an address that mixes both can reach at most twice the limit.
+      for (const [key, count] of daily ? minute.hits : []) if (count > daily / 1440) day.hits.set(key, (day.hits.get(key) ?? 0) + Math.min(count, limit));
+      minute.hits.clear();
+      minute.start = now;
+    }
+    if (now - day.start >= DAY) { day.hits.clear(); day.start = now; }
     const key = typeof ip === 'string' && isIP(ip) === 6 && !/^::ffff:/i.test(ip) ? ipPrefix(ip) ?? ip : ip;
-    const count = (hits.get(key) ?? 0) + 1;
-    hits.set(key, count);
-    return count <= limit;
+    const count = (minute.hits.get(key) ?? 0) + 1;
+    minute.hits.set(key, count);
+    if (daily && (day.hits.get(key) ?? 0) + count > daily) return Math.ceil((day.start + DAY - now) / 1000);
+    return count > limit ? 60 : 0;
   };
 }
 
@@ -164,13 +172,14 @@ async function readJson(req, max, json) {
 
 // A JA4 header is read only from fingerproxy or when named (ja4Header): proxies pass on headers a client sends itself
 // (through Cloudflare a client's own x-ja4 and cf-ja4 reached the server), so name only one the edge always overwrites.
-// rateLimit: high enough for an office behind one address, while one address cannot flood the store. highActivity: see identify().
+// rateLimit (a minute), dailyLimit: high enough for an office behind one address, while one address cannot flood the store.
+// highActivity: see identify().
 // matchLinkedId: linkedId is the signed-in account, see identify().
 // ja4plus: record JA4H and (Linux) JA4T, FoxIO License 1.1 (see src/ja4plus.js); only without a proxy, which sends its own.
-export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 600, highActivity = undefined, ja4plus = false, oldTokenSecret = null, fullUrl = false, retentionDays = 90, matchLinkedId = false } = {}) {
+export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 600, dailyLimit = 50000, highActivity = undefined, ja4plus = false, oldTokenSecret = null, fullUrl = false, retentionDays = 90, matchLinkedId = false } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
   // Refused here: NaN would turn the rate limit or the retention off, and a wrong key would fail every visit.
-  for (const [name, value] of Object.entries({ trustProxy, rateLimit, highActivity, retentionDays })) {
+  for (const [name, value] of Object.entries({ trustProxy, rateLimit, dailyLimit, highActivity, retentionDays })) {
     if (value !== undefined && !(value >= 0)) throw new TypeError(name + ' must be a number, 0 or more');
   }
   if (sealKey) { try { seal({}, sealKey); } catch { throw new TypeError('sealKey must be 32 bytes, or their base64'); } }
@@ -180,7 +189,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
     if (!/^https?:$/.test(protocol) || username || password) throw new TypeError('webhook needs an http:// or https:// url without a user name or password');
     if (!webhook.secret) throw new TypeError('webhook needs a secret');
   }
-  const allow = rateLimit > 0 ? rateLimiter(rateLimit) : null;
+  const limiter = rateLimit > 0 ? rateLimiter(rateLimit, dailyLimit) : null;
   // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
   // so the client is that many entries from the right); true trusts the whole header (left-most entry, spoofable).
   const hops = trustProxy === true ? Infinity : Math.max(fingerproxy ? 1 : 0, Math.trunc(Number(trustProxy)) || 0);
@@ -235,7 +244,8 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
       if (req.method === 'POST' && pathname === '/identify') {
         const forwarded = hops && typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',').map(value => value.trim()).filter(Boolean) : [];
         const ip = forwarded.length ? withoutPort(forwarded[Math.max(0, forwarded.length - hops)]) : (req.socket.fpRemoteAddress ?? req.socket.remoteAddress ?? null);
-        if (allow && !allow(ip)) { json(429, { error: 'too_many_requests' }, { 'retry-after': '60' }); return; }
+        const wait = limiter?.(ip);
+        if (wait) { json(429, { error: 'too_many_requests' }, { 'retry-after': String(wait) }); return; }
         const read = await readJson(req, 262144, json);
         if (!read) return;
         if (read.invalid) { json(400, { error: 'invalid_json' }); return; }
@@ -440,7 +450,7 @@ async function main() {
   const geo = process.env.GEO_DB || process.env.IP_LISTS ? openGeo(process.env.GEO_DB?.split(',') ?? [], lists) : null;
   const p0f = process.env.P0F_SOCKET ? openP0f(process.env.P0F_SOCKET) : null;
   const app = createServer({ store, tokenSecret: process.env.TOKEN_SECRET, apiKey: process.env.API_KEY, sealKey: process.env.SEAL_KEY ?? null, webhook: process.env.WEBHOOK_URL && process.env.WEBHOOK_SECRET ? { url: process.env.WEBHOOK_URL, secret: process.env.WEBHOOK_SECRET } : null, tls, trustProxy: Number(process.env.TRUST_PROXY ?? 0), fingerproxy: process.env.FINGERPROXY === '1', ja4Header: process.env.JA4_HEADER || undefined, geo, p0f,
-    rateLimit: process.env.RATE_LIMIT ? Number(process.env.RATE_LIMIT) : undefined, highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined, ja4plus: process.env.JA4PLUS === '1',
+    rateLimit: process.env.RATE_LIMIT ? Number(process.env.RATE_LIMIT) : undefined, dailyLimit: process.env.DAILY_LIMIT ? Number(process.env.DAILY_LIMIT) : undefined, highActivity: process.env.HIGH_ACTIVITY ? Number(process.env.HIGH_ACTIVITY) : undefined, ja4plus: process.env.JA4PLUS === '1',
     oldTokenSecret: process.env.TOKEN_SECRET_OLD || null, fullUrl: process.env.FULL_URL === '1', retentionDays: process.env.RETENTION_DAYS ? Number(process.env.RETENTION_DAYS) : undefined, matchLinkedId: process.env.MATCH_LINKED_ID === '1' });
   const { url } = await app.listen(Number(process.env.PORT || (tls ? 8443 : 8080)), process.env.HOST ?? '0.0.0.0');
   console.log('visitorprint listening on ' + url);

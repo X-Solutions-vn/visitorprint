@@ -13,7 +13,7 @@ import { connect } from 'node:net';
 import { createHmac, randomBytes } from 'node:crypto';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { openStore } from '../src/store.js';
-import { createServer } from '../src/server.js';
+import { createServer, rateLimiter } from '../src/server.js';
 import { unseal } from '../src/seal.js';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/edge-identify-body.json', import.meta.url), 'utf8'));
@@ -265,6 +265,54 @@ test('default rate limit is 600 and zero disables it', async t => {
   for (let i = 0; i < 601; i++) assert.equal((await call(unlimitedUrl + '/identify', { method: 'POST', headers: { 'x-forwarded-for': '192.0.2.1' }, data: '{' })).status, 400);
 });
 
+test('daily limit: one address cannot fill the disk, whatever its minutes look like', () => {
+  const MINUTE = 60000, start = 1800000000000;
+  const flood = (perMinute, minutes, limiter = rateLimiter(600, 50000), from = start) => {
+    let allowed = 0;
+    for (let m = 0; m < minutes; m++) for (let i = 0; i < perMinute; i++) if (!limiter('192.0.2.1', from + m * MINUTE)) allowed++;
+    return allowed;
+  };
+  assert.equal(flood(600, 1440), 50000);
+  assert.equal(flood(2000, 100), 50000, 'calls refused by the minute do not use up the day');
+  assert.equal(flood(34, 1440), 34 * 1440, 'under the daily average nothing is refused');
+  const limiter = rateLimiter(600, 50000);
+  flood(600, 100, limiter);
+  assert.equal(limiter('192.0.2.1', start + 100 * MINUTE), 1340 * 60, 'seconds until the day is over');
+  assert.equal(limiter('192.0.2.2', start + 100 * MINUTE), 0, 'another address');
+  assert.equal(limiter('192.0.2.1', start + 1440 * MINUTE), 0, 'the next day');
+  assert.equal(flood(600, 1440, rateLimiter(600)), 600 * 1440, 'no daily limit');
+});
+
+test('daily limit over HTTP: 429 with the seconds left; rateLimit 0 turns it off too', async t => {
+  for (const [options, last] of [[{ dailyLimit: 2 }, 429], [{ dailyLimit: 0 }, 200], [{ dailyLimit: 2, rateLimit: 0 }, 200]]) {
+    const store = openStore(':memory:');
+    const app = createServer({ store, tokenSecret: secret, apiKey, ...options });
+    t.after(async () => { await app.close(); store.close(); });
+    const { url } = await start(app);
+    const post = () => call(url + '/identify', { method: 'POST', data: JSON.stringify(fixture) });
+    assert.deepEqual([(await post()).status, (await post()).status], [200, 200]);
+    const third = await post();
+    assert.equal(third.status, last, JSON.stringify(options));
+    if (last === 429) assert.equal(third.headers['retry-after'], '86400');
+  }
+});
+
+test('long request headers are cut in the stored event only', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, fingerproxy: true });
+  const direct = createServer({ store, tokenSecret: secret, apiKey });
+  const { url } = await start(app), { url: directUrl } = await start(direct);
+  t.after(async () => { await app.close(); await direct.close(); store.close(); });
+  const long = 'z'.repeat(3000);
+  const post = async (url, headers) => store.getEvent(JSON.parse((await call(url + '/identify', { method: 'POST', headers, data: JSON.stringify(fixture) })).body).requestId);
+  const e = await post(url, { 'user-agent': long + '1', 'x-ja4-fingerprint': 't13d1516h2_' + long, 'x-http2-fingerprint': long });
+  for (const field of ['userAgent', 'ja4', 'http2']) assert.equal(e[field].length, 1024, field);
+  const many = await post(directUrl, Object.fromEntries(Array.from({ length: 40 }, (_, i) => ['x'.repeat(90) + i, '1'])));
+  assert.equal(many.headerOrder.length, 1024);
+  const other = await post(url, { 'user-agent': long + 'y' });
+  assert.notEqual(other.signals.uaFamily, e.signals.uaFamily, 'matching reads the whole User-Agent');
+});
+
 test('IPv6 rate limit groups /64; IPv4-mapped addresses stay per address', async t => {
   const store = openStore(':memory:');
   const app = createServer({ store, tokenSecret: secret, apiKey, trustProxy: true, rateLimit: 2 });
@@ -492,7 +540,7 @@ test('options that would silently turn a protection off are refused', async () =
   const store = openStore(':memory:');
   try {
     const options = { store, tokenSecret: secret, apiKey };
-    for (const bad of [{ rateLimit: NaN }, { rateLimit: -1 }, { retentionDays: NaN }, { highActivity: NaN }, { trustProxy: NaN }, { sealKey: 'abc' }, { webhook: { url: 'nowhere', secret: 's' } }, { webhook: { url: 'localhost:3000/hook', secret: 's' } }, { webhook: { url: 'ftp://127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://user:password@127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://127.0.0.1/' } }]) {
+    for (const bad of [{ rateLimit: NaN }, { rateLimit: -1 }, { dailyLimit: NaN }, { retentionDays: NaN }, { highActivity: NaN }, { trustProxy: NaN }, { sealKey: 'abc' }, { webhook: { url: 'nowhere', secret: 's' } }, { webhook: { url: 'localhost:3000/hook', secret: 's' } }, { webhook: { url: 'ftp://127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://user:password@127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://127.0.0.1/' } }]) {
       assert.throws(() => createServer({ ...options, ...bad }), TypeError, JSON.stringify(bad));
     }
     await createServer({ ...options, rateLimit: 0, retentionDays: 0, highActivity: 0, trustProxy: true, sealKey }).close();
@@ -502,7 +550,7 @@ test('options that would silently turn a protection off are refused', async () =
 test('the command stops with a message on a wrong environment', () => {
   const dir = mkdtempSync(join(tmpdir(), 'visitorprint-env-'));
   try {
-    for (const [name, env] of [['TLS_CERT', { TLS_KEY: 'key.pem' }], ['WEBHOOK_SECRET', { WEBHOOK_URL: 'http://127.0.0.1/' }], ['FULL_URL', { FULL_URL: 'true' }], ['rateLimit', { RATE_LIMIT: 'abc' }], ['retentionDays', { RETENTION_DAYS: '7d' }], ['sealKey', { SEAL_KEY: 'abc' }], ['webhook', { WEBHOOK_URL: 'localhost:3000/hook', WEBHOOK_SECRET: 's' }]]) {
+    for (const [name, env] of [['TLS_CERT', { TLS_KEY: 'key.pem' }], ['WEBHOOK_SECRET', { WEBHOOK_URL: 'http://127.0.0.1/' }], ['FULL_URL', { FULL_URL: 'true' }], ['rateLimit', { RATE_LIMIT: 'abc' }], ['dailyLimit', { DAILY_LIMIT: 'abc' }], ['retentionDays', { RETENTION_DAYS: '7d' }], ['sealKey', { SEAL_KEY: 'abc' }], ['webhook', { WEBHOOK_URL: 'localhost:3000/hook', WEBHOOK_SECRET: 's' }]]) {
       const run = spawnSync(process.execPath, [fileURLToPath(new URL('../src/server.js', import.meta.url))], { cwd: dir, env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOST: '127.0.0.1', PORT: '0', TOKEN_SECRET: 's', API_KEY: 'k', ...env }, encoding: 'utf8', timeout: 10000 });
       assert.equal(run.status, 1, name + ': ' + run.stdout + run.stderr);
       assert.match(run.stderr, new RegExp('^visitorprint: .*' + name, 'm'));
