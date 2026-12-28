@@ -174,7 +174,12 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
     if (value !== undefined && !(value >= 0)) throw new TypeError(name + ' must be a number, 0 or more');
   }
   if (sealKey) { try { seal({}, sealKey); } catch { throw new TypeError('sealKey must be 32 bytes, or their base64'); } }
-  if (webhook && !(URL.canParse(webhook.url) && webhook.secret)) throw new TypeError('webhook needs a valid url and a secret');
+  if (webhook) {
+    // fetch refuses these ('localhost:3000/hook' has the scheme localhost:), so no event would ever arrive.
+    const { protocol, username, password } = URL.parse(webhook.url) ?? {};
+    if (!/^https?:$/.test(protocol) || username || password) throw new TypeError('webhook needs an http:// or https:// url without a user name or password');
+    if (!webhook.secret) throw new TypeError('webhook needs a secret');
+  }
   const allow = rateLimit > 0 ? rateLimiter(rateLimit) : null;
   // Express semantics: a number is how many reverse proxies sit in front (each appends the address it saw to X-Forwarded-For,
   // so the client is that many entries from the right); true trusts the whole header (left-most entry, spoofable).
@@ -271,7 +276,9 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) { json(403, { error: 'forbidden' }); return; }
         const [, kind, rawId] = api;
         let id;
-        try { id = decodeURIComponent(rawId); } catch { json(400, { error: 'invalid_request', message: 'invalid path' }); return; }
+        try { id = decodeURIComponent(rawId); } catch {}
+        // No ID holds a NUL, and Postgres refuses it in a query.
+        if (id === undefined || id.includes('\0')) { json(400, { error: 'invalid_request', message: 'invalid path' }); return; }
         const params = requestUrl.searchParams;
         const route = req.method + ' ' + kind + (kind === 'events' && rawId === 'search' ? ' search' : '');
         if (route === 'GET events search') {

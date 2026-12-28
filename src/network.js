@@ -59,7 +59,20 @@ export function openGeo(files = [], lists = {}) {
   };
 }
 
-const utcOffset = (timeZone, now) => new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'longOffset' }).formatToParts(now).find(part => part.type === 'timeZoneName').value;
+// find's answers, kept until the next quarter of an hour (clocks change only on one). Finding the offsets of the United States
+// takes 1.6 ms, and every visit needs them. At most 1,000, because the client chooses the time zone's spelling.
+const perQuarterHour = find => {
+  const known = new Map();
+  let quarter = null;
+  return (key, now) => {
+    const current = Math.floor(now / 900000);
+    if (current !== quarter || known.size >= 1000) { known.clear(); quarter = current; }
+    if (!known.has(key)) known.set(key, find(key, now));
+    return known.get(key);
+  };
+};
+const utcOffset = perQuarterHour((timeZone, now) => new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'longOffset' }).formatToParts(now).find(part => part.type === 'timeZoneName').value);
+const countryOffsets = perQuarterHour((country, now) => new Set((new Intl.Locale('und-' + country).getTimeZones?.() ?? []).map(zone => utcOffset(zone, now))));
 
 // VPN signs: the browser clock fits no timezone of the IP's country, the range is a known VPN (Anonymous-IP database or list),
 // a relay (iCloud Private Relay: hides the IP but keeps the region), or the TCP stack p0f saw belongs to another OS than the
@@ -70,10 +83,9 @@ const utcOffset = (timeZone, now) => new Intl.DateTimeFormat('en-US', { timeZone
 export function detectVpn(ipInfo, timezone, now = Date.now(), userAgent = null, tcp = null) {
   let timezoneMismatch = null;
   try {
-    const zones = ipInfo?.country ? new Intl.Locale('und-' + ipInfo.country).getTimeZones?.() ?? [] : [];
-    if (typeof timezone === 'string' && zones.length) {
-      const own = utcOffset(timezone, now);
-      timezoneMismatch = !zones.some(zone => utcOffset(zone, now) === own);
+    if (ipInfo?.country && typeof timezone === 'string') {
+      const offsets = countryOffsets(ipInfo.country, now);
+      if (offsets.size) timezoneMismatch = !offsets.has(utcOffset(timezone, now));
     }
   } catch {} // unknown zone or region
   const relay = ipInfo?.relay ?? null;

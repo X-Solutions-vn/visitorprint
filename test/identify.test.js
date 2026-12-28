@@ -438,6 +438,20 @@ test('retention-safe visitor lookup, timestamps, secret rotation and URL privacy
   } finally { store.close(); }
 });
 
+test('objects where the browser sends text or a number are ignored, not an error', async () => {
+  const store = openStore(':memory:');
+  try {
+    const odd = { toString: 1, valueOf: 1 }; // throws when turned into text or a number
+    for (const userAgent of ['Mozilla/5.0 (Macintosh)', 'Mozilla/5.0 (Linux; Android 16) Mobile']) for (const [name, value] of [['webGlBasics', { renderer: odd }], ['webGlBasics', { rendererUnmasked: odd }], ['platform', odd], ['userAgentData', { platformVersion: odd }], ['touchSupport', { maxTouchPoints: odd }]]) {
+      const body = structuredClone(fixture);
+      delete body.stored;
+      body.components[name] = { value };
+      const { event } = await identify({ store, body, ip: '203.0.113.7', userAgent, tokenSecret: secret, now });
+      assert.deepEqual([event.visitorFound !== undefined, event.virtualMachine], [true, { result: false }], name);
+    }
+  } finally { store.close(); }
+});
+
 test('smart signals: virtual machine, developer tools, privacy settings, anti-detect, IP lists and the suspect score', async () => {
   const store = openStore(':memory:');
   try {

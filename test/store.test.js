@@ -112,6 +112,24 @@ test('same-turn saves share commit; duplicate and close preserve other saves', a
   } finally { reader.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('webhook results commit together, and resolve once committed', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'visitorprint-store-')); const file = path.join(dir, 'events.sqlite');
+  const store = openStore(file);
+  const reader = new DatabaseSync(file);
+  const pending = () => reader.prepare('SELECT COUNT(*) count FROM events WHERE webhook_due IS NOT NULL').get().count;
+  try {
+    await Promise.all(['a', 'b'].map(requestId => store.saveEvent(ev({ requestId }), 100).committed));
+    assert.equal(pending(), 2);
+    const results = ['a', 'b'].map(requestId => store.setWebhook(requestId, null));
+    const saved = store.saveEvent(ev({ requestId: 'c' }), 100);
+    assert.equal(pending(), 2, 'one commit for the three, still open');
+    await Promise.all([...results, saved.committed]);
+    assert.equal(pending(), 1);
+    store.setWebhook('c', null);
+    assert.deepEqual(store.dueWebhooks(100, 500, 10), [], 'a waiting result counts at once');
+  } finally { store.close(); reader.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('file database retains data after reopen', () => {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'visitorprint-store-')); const file=path.join(dir,'events.sqlite');
   try { const first=openStore(file); first.saveEvent(ev({requestId:'persist'})); first.close(); const second=openStore(file); try { assert.deepEqual(second.getEvent('persist'),ev({requestId:'persist'})); } finally { second.close(); } }

@@ -131,7 +131,7 @@ export function browserSignals(components, checks) {
   const gl = components?.webGlBasics?.value;
   const apis = Array.isArray(checks.overridden) ? checks.overridden.filter(name => typeof name === 'string' && /^[\w.]{1,64}$/.test(name)).slice(0, 32) : null;
   return {
-    virtualMachine: gl !== null && typeof gl === 'object' ? { result: VIRTUAL_GPU.test(gl.rendererUnmasked + ' ' + gl.renderer) } : null,
+    virtualMachine: gl !== null && typeof gl === 'object' ? { result: [gl.rendererUnmasked, gl.renderer].some(text => typeof text === 'string' && VIRTUAL_GPU.test(text)) } : null,
     // A console.table that takes a millisecond is being rendered: DevTools are open, or an automation client listens to the
     // console (Playwright on Chromium and WebKit). 0 ms without either (measured on Edge 159 and Firefox 159).
     developerTools: Number.isFinite(checks.devtoolsMs) ? { result: checks.devtoolsMs >= 1 } : null,
@@ -246,8 +246,8 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       // Chrome a Linux one (a Linux laptop with a touch screen counts too). Same-network computers return as long
       // as their events are kept; phones and other networks use 30 days. Other networks need canvas: Safari 17+ and Brave send none, so strangers
       // with one model would merge.
-      const ua = userAgent ?? '';
-      const handheld = /Mobi|Android|iPhone|iPad|iPod/.test(ua) || (/Macintosh|X11; Linux/.test(ua) && body.components.touchSupport?.value?.maxTouchPoints > 0);
+      const ua = userAgent ?? '', touchPoints = body.components.touchSupport?.value?.maxTouchPoints;
+      const handheld = /Mobi|Android|iPhone|iPad|iPod/.test(ua) || (/Macintosh|X11; Linux/.test(ua) && Number.isFinite(touchPoints) && touchPoints > 0);
       const since = now - candidateDays * 86400000;
       // One account has a few devices, so its visits need only `threshold` on any network, for phones too. A linkedId with more
       // than 10 visitors is no single person's (a shared login, a constant), so it says nothing. 31 rows at 3 each show an 11th.

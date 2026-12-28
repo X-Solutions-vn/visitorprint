@@ -56,12 +56,13 @@ export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } =
       else if (['canvas', 'webGlExtensions'].includes(name) && typeof component?.hash === 'string' && /^[0-9a-f]{12}$/.test(component.hash)) signals[name] = component.hash;
     }
   }
-  const emulated = EMULATED_UA.test(userAgent) && (components?.userAgentData?.value ? /^(?:Win|Mac)/ : /^Win/).test(components?.platform?.value);
+  const emulated = EMULATED_UA.test(userAgent) && typeof components?.platform?.value === 'string' && (components.userAgentData?.value ? /^(?:Win|Mac)/ : /^Win/).test(components.platform.value);
   const { model, kind } = gpuOf(components?.webGlBasics?.value);
   if (model) signals.gpu = h12(model);
   if (kind) signals.gpuKind = h12(kind);
   // Zero-padded, so that versions compare as text.
-  const osMajor = parseInt(components?.userAgentData?.value?.platformVersion, 10);
+  const version = components?.userAgentData?.value?.platformVersion;
+  const osMajor = typeof version === 'string' ? parseInt(version, 10) : NaN;
   if (osMajor >= 0 && osMajor < 1e6) signals.osMajor = String(osMajor).padStart(12, '0');
   if (typeof ja4 === 'string' && ja4.length) signals.ja4 = h12(ja4Stable(ja4));
   // Brave sends Chrome's User-Agent; naming it keeps it apart from Chrome on the same machine with the signals it has left.

@@ -284,6 +284,8 @@ test('malformed API paths return 400 after API key check', async t => {
   t.after(async () => { await app.close(); store.close(); });
   assert.equal((await call(url + '/events/%zz', { headers: { 'auth-api-key': apiKey } })).status, 400);
   assert.equal((await call(url + '/events/%zz')).status, 403);
+  // Postgres refuses NUL in a query.
+  for (const [method, path] of [['GET', '/events/%00'], ['PUT', '/events/a%00b'], ['GET', '/visitors/%00'], ['DELETE', '/visitors/a%00b']]) assert.equal((await call(url + path, { method, headers: { 'auth-api-key': apiKey }, data: method === 'PUT' ? '{"suspect":true}' : undefined })).status, 400, method + ' ' + path);
   const invalid = await call(url + '//');
   assert.equal(invalid.status, 400);
   assert.deepEqual(JSON.parse(invalid.body), { error: 'invalid_request', message: 'invalid path' });
@@ -490,7 +492,7 @@ test('options that would silently turn a protection off are refused', async () =
   const store = openStore(':memory:');
   try {
     const options = { store, tokenSecret: secret, apiKey };
-    for (const bad of [{ rateLimit: NaN }, { rateLimit: -1 }, { retentionDays: NaN }, { highActivity: NaN }, { trustProxy: NaN }, { sealKey: 'abc' }, { webhook: { url: 'nowhere', secret: 's' } }, { webhook: { url: 'http://127.0.0.1/' } }]) {
+    for (const bad of [{ rateLimit: NaN }, { rateLimit: -1 }, { retentionDays: NaN }, { highActivity: NaN }, { trustProxy: NaN }, { sealKey: 'abc' }, { webhook: { url: 'nowhere', secret: 's' } }, { webhook: { url: 'localhost:3000/hook', secret: 's' } }, { webhook: { url: 'ftp://127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://user:password@127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://127.0.0.1/' } }]) {
       assert.throws(() => createServer({ ...options, ...bad }), TypeError, JSON.stringify(bad));
     }
     await createServer({ ...options, rateLimit: 0, retentionDays: 0, highActivity: 0, trustProxy: true, sealKey }).close();
@@ -500,7 +502,7 @@ test('options that would silently turn a protection off are refused', async () =
 test('the command stops with a message on a wrong environment', () => {
   const dir = mkdtempSync(join(tmpdir(), 'visitorprint-env-'));
   try {
-    for (const [name, env] of [['TLS_CERT', { TLS_KEY: 'key.pem' }], ['WEBHOOK_SECRET', { WEBHOOK_URL: 'http://127.0.0.1/' }], ['FULL_URL', { FULL_URL: 'true' }], ['rateLimit', { RATE_LIMIT: 'abc' }], ['retentionDays', { RETENTION_DAYS: '7d' }], ['sealKey', { SEAL_KEY: 'abc' }]]) {
+    for (const [name, env] of [['TLS_CERT', { TLS_KEY: 'key.pem' }], ['WEBHOOK_SECRET', { WEBHOOK_URL: 'http://127.0.0.1/' }], ['FULL_URL', { FULL_URL: 'true' }], ['rateLimit', { RATE_LIMIT: 'abc' }], ['retentionDays', { RETENTION_DAYS: '7d' }], ['sealKey', { SEAL_KEY: 'abc' }], ['webhook', { WEBHOOK_URL: 'localhost:3000/hook', WEBHOOK_SECRET: 's' }]]) {
       const run = spawnSync(process.execPath, [fileURLToPath(new URL('../src/server.js', import.meta.url))], { cwd: dir, env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOST: '127.0.0.1', PORT: '0', TOKEN_SECRET: 's', API_KEY: 'k', ...env }, encoding: 'utf8', timeout: 10000 });
       assert.equal(run.status, 1, name + ': ' + run.stdout + run.stderr);
       assert.match(run.stderr, new RegExp('^visitorprint: .*' + name, 'm'));

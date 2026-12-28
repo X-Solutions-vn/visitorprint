@@ -273,6 +273,26 @@ export function openStore(file) {
     try { db.exec('COMMIT'); pending.resolve(); }
     catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); signalCache.clear(); repeat.clear(); pending.reject(error); }
   };
+  // Runs fn in the open transaction, or a new one: one fsync serves all visits and webhook results waiting in this event-loop
+  // turn; callers wait until that commit.
+  const grouped = fn => {
+    if (!group) {
+      db.exec('BEGIN IMMEDIATE');
+      group = Promise.withResolvers();
+      group.promise.catch(() => {});
+      setImmediate(flush);
+    }
+    try {
+      db.exec('SAVEPOINT save');
+      fn();
+      db.exec('RELEASE save');
+    } catch (error) {
+      if (db.isTransaction) { db.exec('ROLLBACK TO save'); db.exec('RELEASE save'); }
+      else { signalCache.clear(); repeat.clear(); group?.reject(error); group = null; }
+      throw error;
+    }
+    return group.promise;
+  };
   const atomic = fn => {
     flush();
     db.exec('BEGIN IMMEDIATE');
@@ -311,29 +331,16 @@ export function openStore(file) {
   }));
   return {
     saveEvent(e, webhookDue = null) {
-      if (!group) {
-        db.exec('BEGIN IMMEDIATE');
-        group = Promise.withResolvers();
-        group.promise.catch(() => {});
-        // One fsync serves all visits waiting in this event-loop turn; callers wait until that commit.
-        setImmediate(flush);
-      }
       try {
-        db.exec('SAVEPOINT save');
-        q.insert.run(...eventRow(e, repeat.is(e)), webhookDue);
-        q.upsertVisitor.run(e.visitorId, e.timestamp, ...visitorRow(e));
-        for (const key of new Set([column(e.deviceKey), column(e.androidKey)].filter(value => value !== null))) q.upsertDevice.run(key, e.visitorId, e.timestamp);
-        db.exec('RELEASE save');
-      } catch (error) {
-        repeat.forget(e.visitorId);
-        if (db.isTransaction) { db.exec('ROLLBACK TO save'); db.exec('RELEASE save'); }
-        else { signalCache.clear(); repeat.clear(); group?.reject(error); group = null; }
-        throw error;
-      }
-      return { committed: group.promise };
+        return { committed: grouped(() => {
+          q.insert.run(...eventRow(e, repeat.is(e)), webhookDue);
+          q.upsertVisitor.run(e.visitorId, e.timestamp, ...visitorRow(e));
+          for (const key of new Set([column(e.deviceKey), column(e.androidKey)].filter(value => value !== null))) q.upsertDevice.run(key, e.visitorId, e.timestamp);
+        }) };
+      } catch (error) { repeat.forget(e.visitorId); throw error; }
     },
     dueWebhooks(now, lease, limit) { return write(() => dueRows(q.dueWebhooks.all(now, lease, limit))); },
-    setWebhook(requestId, due) { write(() => q.setWebhook.run(requestId, due)); },
+    setWebhook(requestId, due) { return grouped(() => q.setWebhook.run(requestId, due)); },
     getEvent(requestId) { return toEvent(q.event.all(requestId)); },
     visitor(visitorId) { const row = q.visitor.get(visitorId); return row ? toVisitor(row) : null; },
     deviceVisitor(key) { return q.device.get(key)?.visitor_id ?? null; },

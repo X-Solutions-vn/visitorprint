@@ -90,6 +90,9 @@ test('detectVpn: timezone offset against the IP country, and known VPN ranges', 
   assert.deepEqual(detectVpn(se, 'Asia/Saigon', now), { result: true, methods: { timezoneMismatch: true, publicVPN: false, relay: null, osMismatch: null } });
   assert.equal(detectVpn({ country: 'VN', anonymous: null }, 'Asia/Ho_Chi_Minh', now).methods.timezoneMismatch, false, 'zone aliases agree');
   assert.equal(detectVpn({ country: 'US', anonymous: null }, 'America/Denver', now).result, false, 'any zone of a multi-zone country');
+  // Offsets are kept for a quarter of an hour: New York's clocks changed on 2026-03-08 at 07:00 UTC, Bogota's never do.
+  const change = Date.UTC(2026, 2, 8, 7), mismatch = (country, zone, at) => detectVpn({ country, anonymous: null }, zone, at).methods.timezoneMismatch;
+  for (const at of [change - 1, change, change - 1]) assert.equal(mismatch('CO', 'America/New_York', at), at >= change, 'the visit\'s own time counts');
   assert.deepEqual(detectVpn({ country: null, anonymous: ['anonymous_vpn'] }, 'UTC', now), { result: true, methods: { timezoneMismatch: null, publicVPN: true, relay: null, osMismatch: null } });
   assert.deepEqual(detectVpn({ country: 'SE', anonymous: null }, 'Mars/Base', now), null, 'bad zone and no VPN data: unknown');
   for (const info of [null, undefined, { asn: 1 }]) assert.equal(detectVpn(info, 'UTC', now), null);
