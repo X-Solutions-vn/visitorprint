@@ -540,7 +540,7 @@ test('options that would silently turn a protection off are refused', async () =
   const store = openStore(':memory:');
   try {
     const options = { store, tokenSecret: secret, apiKey };
-    for (const bad of [{ rateLimit: NaN }, { rateLimit: -1 }, { dailyLimit: NaN }, { retentionDays: NaN }, { highActivity: NaN }, { trustProxy: NaN }, { sealKey: 'abc' }, { webhook: { url: 'nowhere', secret: 's' } }, { webhook: { url: 'localhost:3000/hook', secret: 's' } }, { webhook: { url: 'ftp://127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://user:password@127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://127.0.0.1/' } }]) {
+    for (const bad of [{ tokenSecret: 'change-me' }, { apiKey: 'change-me' }, { oldTokenSecret: 'change-me' }, { rateLimit: NaN }, { rateLimit: -1 }, { dailyLimit: NaN }, { retentionDays: NaN }, { highActivity: NaN }, { trustProxy: NaN }, { sealKey: 'abc' }, { webhook: { url: 'nowhere', secret: 's' } }, { webhook: { url: 'localhost:3000/hook', secret: 's' } }, { webhook: { url: 'ftp://127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://user:password@127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://127.0.0.1/' } }]) {
       assert.throws(() => createServer({ ...options, ...bad }), TypeError, JSON.stringify(bad));
     }
     await createServer({ ...options, rateLimit: 0, retentionDays: 0, highActivity: 0, trustProxy: true, sealKey }).close();
@@ -550,7 +550,7 @@ test('options that would silently turn a protection off are refused', async () =
 test('the command stops with a message on a wrong environment', () => {
   const dir = mkdtempSync(join(tmpdir(), 'visitorprint-env-'));
   try {
-    for (const [name, env] of [['TLS_CERT', { TLS_KEY: 'key.pem' }], ['WEBHOOK_SECRET', { WEBHOOK_URL: 'http://127.0.0.1/' }], ['FULL_URL', { FULL_URL: 'true' }], ['rateLimit', { RATE_LIMIT: 'abc' }], ['dailyLimit', { DAILY_LIMIT: 'abc' }], ['retentionDays', { RETENTION_DAYS: '7d' }], ['sealKey', { SEAL_KEY: 'abc' }], ['webhook', { WEBHOOK_URL: 'localhost:3000/hook', WEBHOOK_SECRET: 's' }]]) {
+    for (const [name, env] of [['TLS_CERT', { TLS_KEY: 'key.pem' }], ['WEBHOOK_SECRET', { WEBHOOK_URL: 'http://127.0.0.1/' }], ['FULL_URL', { FULL_URL: 'true' }], ['tokenSecret', { TOKEN_SECRET: 'change-me' }], ['apiKey', { API_KEY: 'change-me' }], ['rateLimit', { RATE_LIMIT: 'abc' }], ['dailyLimit', { DAILY_LIMIT: 'abc' }], ['retentionDays', { RETENTION_DAYS: '7d' }], ['sealKey', { SEAL_KEY: 'abc' }], ['webhook', { WEBHOOK_URL: 'localhost:3000/hook', WEBHOOK_SECRET: 's' }]]) {
       const run = spawnSync(process.execPath, [fileURLToPath(new URL('../src/server.js', import.meta.url))], { cwd: dir, env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOST: '127.0.0.1', PORT: '0', TOKEN_SECRET: 's', API_KEY: 'k', ...env }, encoding: 'utf8', timeout: 10000 });
       assert.equal(run.status, 1, name + ': ' + run.stdout + run.stderr);
       assert.match(run.stderr, new RegExp('^visitorprint: .*' + name, 'm'));

@@ -178,6 +178,8 @@ async function readJson(req, max, json) {
 // ja4plus: record JA4H and (Linux) JA4T, FoxIO License 1.1 (see src/ja4plus.js); only without a proxy, which sends its own.
 export function createServer({ store, tokenSecret, apiKey, sealKey = null, webhook = null, tls = null, trustProxy = false, fingerproxy = false, ja4Header = fingerproxy ? 'x-ja4-fingerprint' : null, geo = null, p0f = null, cookieName = '_fpv', rateLimit = 600, dailyLimit = 50000, highActivity = undefined, ja4plus = false, oldTokenSecret = null, fullUrl = false, retentionDays = 90, matchLinkedId = false } = {}) {
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
+  // The value an older README showed: anyone can read it there, then the events, or sign visitor tokens.
+  if ([tokenSecret, apiKey, oldTokenSecret].includes('change-me')) throw new TypeError('tokenSecret, oldTokenSecret and apiKey must be secrets of your own, not change-me');
   // Refused here: NaN would turn the rate limit or the retention off, and a wrong key would fail every visit.
   for (const [name, value] of Object.entries({ trustProxy, rateLimit, dailyLimit, highActivity, retentionDays })) {
     if (value !== undefined && !(value >= 0)) throw new TypeError(name + ' must be a number, 0 or more');

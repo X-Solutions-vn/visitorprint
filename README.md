@@ -14,14 +14,15 @@ and an Android phone (Android 11: Chrome 159 and Mi Browser).
 ## Run
 
 ```sh
-npm install <path or git URL of this repository>   # or, in a checkout: npm install
-TOKEN_SECRET=change-me API_KEY=change-me \
+npm install git+https://github.com/X-Solutions-vn/visitorprint.git#v0.1.0   # or, in a checkout: npm install
+# Once: two random secrets in .env. Keep the file and keep it out of git: a new TOKEN_SECRET voids every visitor ID stored in a browser.
+node -p "['TOKEN_SECRET', 'API_KEY'].map(name => name + '=' + require('crypto').randomBytes(32).toString('hex')).join('\n')" > .env
 TLS_KEY=key.pem TLS_CERT=cert.pem \
-npx visitorprint                   # in a checkout: node src/server.js; https://0.0.0.0:8443, demo page at /
+node --env-file=.env node_modules/visitorprint/src/server.js   # in a checkout: src/server.js; https://0.0.0.0:8443, demo page at /
 ```
 
-To stay on one version, end the git URL with a release tag or a commit (`#<tag or commit>`); Swift Package Manager takes `exact: "<version>"` or
-`revision: "<commit>"` in place of `branch: "main"`.
+With the variables already in the environment, `npx visitorprint` starts it too. `#v0.1.0` keeps you on that release; a commit in its place works as
+well, and without it you get the newest `main`.
 
 Or start it inside a Node backend (an ES module, or CommonJS with `require('visitorprint/server')`), with the variables below as
 options of `createServer`:
@@ -40,7 +41,7 @@ Or in a container (runs as the user `node`, uid 1000; the database is in `/data`
 
 ```sh
 docker build -t visitorprint .
-docker run -d --restart unless-stopped -p 8080:8080 -v visitorprint:/data -e TOKEN_SECRET=change-me -e API_KEY=change-me visitorprint
+docker run -d --restart unless-stopped -p 8080:8080 -v visitorprint:/data --env-file .env visitorprint   # .env as above
 ```
 
 Behind a reverse proxy add `-e TRUST_PROXY=1`. For TLS mount the PEM files (readable by uid 1000), set `TLS_KEY` and `TLS_CERT` to their paths in
@@ -150,7 +151,7 @@ VisitorPrint.Result r = VisitorPrint.identify(context, "https://your-site.exampl
 ```
 
 iOS: in Xcode, File > Add Package Dependencies with this repository's URL; in a package,
-`.package(url: "<this repository>", branch: "main")` and `.product(name: "VisitorPrint", package: "visitorprint")`.
+`.package(url: "https://github.com/X-Solutions-vn/visitorprint.git", exact: "0.1.0")` and `.product(name: "VisitorPrint", package: "visitorprint")`.
 
 ```swift
 import VisitorPrint
@@ -272,6 +273,10 @@ get consent where required, set a retention period (`RETENTION_DAYS`) and let us
 - Article 14 requires deletion that prevents restoration. SQLite files are covered above; on Postgres, deleted rows stay in files until `VACUUM` reuses the space. Database backups and webhook receivers keep their own copies; delete there too.
 
 Not legal advice.
+
+## Security
+
+Report a vulnerability privately, not in an issue: [SECURITY.md](SECURITY.md).
 
 ## License
 
