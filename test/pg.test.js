@@ -180,6 +180,30 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
     assert.equal((await visit(identify, a, '10.0.0.4')).event.method, 'fuzzy', 'a failed call releases its lock');
   });
 
+  await t.test('a visit under way while its visitor is deleted does not bring the visitor back', async () => {
+    const [store, other] = [await open(), await open()];
+    const visit = (store, ip, options = {}) => identify({ store, body: structuredClone(fixture), ip, userAgent: fixture.botd.userAgent.value, tokenSecret: 's', ...options });
+    const gone = async (id, result, ip) => {
+      assert.deepEqual([result.event.method, result.event.visitorId === id], ['new', false]);
+      assert.deepEqual([await other.visitor(id), await other.visits(id)], [null, []]);
+      assert.equal((await visit(store, ip, { cookieToken: result.visitorToken })).event.visitorId, result.event.visitorId, 'the visit was saved as a new visitor');
+    };
+    // Its token named the visitor, which is deleted before the visit is saved.
+    const a = await visit(store, '10.1.0.1');
+    await gone(a.event.visitorId, await visit({ ...store, saveEvent: async (event, ...rest) => { await other.deleteVisitor(a.event.visitorId); return store.saveEvent(event, ...rest); } }, '10.1.0.1', { cookieToken: a.visitorToken }), '10.1.0.1');
+    // Found by its signals and deleted before its row is read, then before the visit is saved.
+    for (const [ip, name] of [['10.1.1.1', 'visitor'], ['10.1.2.1', 'saveEvent']]) {
+      const { event: { visitorId } } = await visit(store, ip);
+      const slow = { ...store, locked: (key, fn) => store.locked(key, s => fn({ ...s, [name]: async (...args) => { await other.deleteVisitor(visitorId); return s[name](...args); } })) };
+      await gone(visitorId, await visit(slow, ip), ip);
+    }
+    for (let i = 0; i < 40; i++) {
+      const ip = `10.2.${i}.1`, { event: { visitorId }, visitorToken } = await visit(store, ip);
+      const [, count] = await Promise.all([visit(store, ip, { cookieToken: visitorToken }), new Promise(resolve => setTimeout(resolve, i % 4)).then(() => other.deleteVisitor(visitorId))]);
+      assert.deepEqual([count, await other.visitor(visitorId), await other.visits(visitorId)], [1, null, []]);
+    }
+  });
+
   await t.test('two servers on one database identify the same browser', async () => {
     const a = createServer({ store: await open(), tokenSecret: 's', apiKey: 'k' });
     const b = createServer({ store: await open(), tokenSecret: 's', apiKey: 'k' });

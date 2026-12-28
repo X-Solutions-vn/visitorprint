@@ -234,6 +234,7 @@ export async function load({ endpoint = '', frame = null } = {}) {
       const res = await fetch(endpoint + '/identify', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout?.(10000), // older browsers have no timeout() and wait
         body: JSON.stringify({ components: requestComponents, botd: botd.getComponents() ?? null, stored, incognito: isIncognito, url: location.href, linkedId, tag, checks }),
       });
       if (!res.ok) throw new Error('identify failed: HTTP ' + res.status);

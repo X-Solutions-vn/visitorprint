@@ -360,7 +360,8 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
       if (!res.headersSent) json(500, { error: 'internal' }); else res.destroy();
     }
   };
-  const server = createHttpServer(handler);
+  // Node waits 5 minutes for a whole request: one address could keep 3,000 unfinished bodies of 256 KB in memory (1 GB measured).
+  const server = createHttpServer({ requestTimeout: 30000, connectionsCheckingInterval: 5000 }, handler);
   server.on('clientError', (error, socket) => socket.destroy());
   if (syn && !tls) server.on('connection', socket => { socket.ja4t = syn.read(socket); });
   let front = null;
@@ -374,17 +375,20 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
       sock.on('close', () => { clearTimeout(late); rawSockets.delete(sock); });
       sock.on('error', () => sock.destroy());
       let chunks = [];
-      let length = 0;
+      let length = 0, need = 5;
       const onData = chunk => {
         chunks.push(chunk);
         length += chunk.length;
+        if (chunks[0][0] !== 0x16 || length > 16389) { sock.destroy(); return; }
+        // Joined twice at most, for the record's length and for the record: one that drips in byte by byte costs no more.
+        if (length < need) return;
         const first = Buffer.concat(chunks, length);
-        if (first[0] !== 0x16 || length > 16389) { sock.destroy(); return; }
-        if (length < 5 || length < 5 + first.readUInt16BE(3)) return;
+        need = 5 + first.readUInt16BE(3);
+        if (length < need) return;
         sock.removeListener('data', onData);
         clearTimeout(late);
         sock.pause();
-        const record = first.subarray(0, 5 + first.readUInt16BE(3));
+        const record = first.subarray(0, need);
         const rest = first.subarray(record.length);
         const d = new Duplex({ read() { sock.resume(); }, write(c, e, cb) { sock.write(c, e, cb); }, final(cb) { sock.end(); cb(); }, destroy(err, cb) { sock.destroy(); cb(err); } });
         d.push(record);
@@ -448,7 +452,7 @@ async function main() {
     console.error('TOKEN_SECRET and API_KEY are required');
     process.exit(1);
   }
-  const store = process.env.DATABASE_URL ? await openPgStore(process.env.DATABASE_URL) : openStore(process.env.DB_FILE ?? 'visitorprint.db');
+  const store = process.env.DATABASE_URL ? await openPgStore(process.env.DATABASE_URL) : openStore(process.env.DB_FILE || 'visitorprint.db');
   // IP_LISTS=tor_exit_node=tor.txt,anonymous_vpn=vpn.txt,hosting_provider=datacenter.txt,relay=relay.csv
   const lists = Object.fromEntries((process.env.IP_LISTS ?? '').split(',').filter(Boolean).map(pair => pair.split(/=(.*)/s, 2)));
   const geo = process.env.GEO_DB || process.env.IP_LISTS ? openGeo(process.env.GEO_DB?.split(',') ?? [], lists) : null;

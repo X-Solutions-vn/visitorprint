@@ -96,8 +96,8 @@ together with a monitor).
 Live traffic was not measured (there was none). Once a server has visits, `node bench/live.mjs visitorprint.db` (or a
 `postgres://` URL; `--days`, `--threshold` and `--wide` try other settings) measures it: it replays the stored visits whose visitor is known for certain, because
 they came with a trusted stored ID or began a new visitor, as if none had a stored ID, and reports for computers and phones how
-often each got the same visitorId, another visitor's or a new one, and which signals had changed on the visits not recognised. It only reads the
-database. A visitor who had cleared the stored ID counts as two, so the share of wrong matches it gives is an upper limit.
+often each got the same visitorId, another visitor's or a new one, and which signals had changed on the visits not recognised. It writes no
+visits, but opening the database of an older version adds the missing columns, tables and indexes, as starting the server does. A visitor who had cleared the stored ID counts as two, so the share of wrong matches it gives is an upper limit.
 A second way: send the signed-in account as `linkedId` and count visitorIds
 per account (missed matches raise it, and so do people's other devices) and accounts per visitorId (wrong merges raise it, and
 so do shared devices). Fingerprint Pro on the same pages with the same `linkedId` gives its two numbers for the same people and

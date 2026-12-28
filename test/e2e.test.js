@@ -83,6 +83,18 @@ test('cookie cleared -> restored from localStorage; cookie + localStorage cleare
   await ctx.close();
 });
 
+test('get() gives up when the server does not answer', async () => {
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  // The agent's 10 s pass in 0.2 s.
+  await ctx.addInitScript(() => { const timeout = AbortSignal.timeout.bind(AbortSignal); AbortSignal.timeout = ms => timeout(ms / 50); });
+  await ctx.route('**/identify', () => {});
+  const p = await ctx.newPage();
+  await p.goto(base);
+  await p.waitForFunction(() => window.__fp, null, { timeout: 10000 });
+  assert.match(await p.evaluate(() => window.__fp.error), /timed out/);
+  await ctx.close();
+});
+
 test('phone emulation in the developer tools keeps the visitorId', async () => {
   const firstContext = await browser.newContext({ ignoreHTTPSErrors: true, viewport: null });
   const first = await visit(firstContext);

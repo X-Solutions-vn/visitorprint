@@ -124,13 +124,15 @@ const SQL = {
 };
 // Postgres takes lists, one statement answers or saves many visits in order given; rows are written in key order so two statements cannot wait for each other. Do not prepare these statements: measured half as fast.
 const PG_COLUMNS = { request_id: 'text', visitor_id: 'text', ts: 'bigint', ip_prefix: 'text', ja4: 'text', asn: 'bigint', wide_key: 'text', heavy_key: 'text', ip: 'text', linked_id: 'text', country: 'text', device_key: 'text', android_key: 'text', data: 'text', webhook_due: 'bigint' };
-const PG_SAVE_COLUMNS = { ...PG_COLUMNS, hardware: 'text', hardware_changed: 'bigint' };
+const PG_SAVE_COLUMNS = { ...PG_COLUMNS, hardware: 'text', hardware_changed: 'bigint', known: 'boolean' };
 const pgLists = columns => `unnest(${Object.values(columns).map((type, i) => `$${i + 1}::${type}[]`).join(', ')}) WITH ORDINALITY i(${Object.keys(columns).join(', ')}, n)`;
 const turned = (rows, columns) => Object.keys(columns).map((_, i) => rows.map(row => row[i]));
-const PG_SAVE = `WITH i AS (SELECT * FROM ${pgLists(PG_SAVE_COLUMNS)}), e AS (INSERT INTO events (${Object.keys(PG_COLUMNS).join(', ')}) SELECT ${Object.keys(PG_COLUMNS).join(', ')} FROM i ORDER BY n), ` +
-  'v AS (INSERT INTO visitors (visitor_id, first_seen, last_seen, hardware, hardware_changed) SELECT visitor_id, MIN(ts), MAX(ts), (ARRAY_AGG(hardware ORDER BY ts DESC, n DESC) FILTER (WHERE hardware IS NOT NULL))[1], MAX(hardware_changed) FROM i GROUP BY visitor_id ORDER BY visitor_id ' + UPDATE_VISITOR + ') ' +
-  'INSERT INTO devices (device_key, visitor_id, last_seen) SELECT DISTINCT ON (k) k, visitor_id, ts FROM (SELECT device_key k, visitor_id, ts, n FROM i UNION ALL SELECT android_key, visitor_id, ts, n FROM i) d WHERE k IS NOT NULL ORDER BY k, ts DESC, n DESC ' +
-  'ON CONFLICT (device_key) DO UPDATE SET visitor_id = excluded.visitor_id, last_seen = excluded.last_seen WHERE excluded.last_seen >= devices.last_seen';
+// A known visitor's row is locked first: one deleted since the visit read it is not written again, and deleteVisitor waits for a save under way.
+const PG_SAVE = `WITH a AS (SELECT * FROM ${pgLists(PG_SAVE_COLUMNS)}), k AS (SELECT visitor_id FROM visitors WHERE visitor_id IN (SELECT visitor_id FROM a WHERE known) ORDER BY visitor_id FOR NO KEY UPDATE), ` +
+  `i AS (SELECT * FROM a WHERE NOT known OR visitor_id IN (SELECT visitor_id FROM k)), e AS (INSERT INTO events (${Object.keys(PG_COLUMNS).join(', ')}) SELECT ${Object.keys(PG_COLUMNS).join(', ')} FROM i ORDER BY n), ` +
+  'v AS (INSERT INTO visitors (visitor_id, first_seen, last_seen, hardware, hardware_changed) SELECT visitor_id, MIN(ts), MAX(ts), (ARRAY_AGG(hardware ORDER BY ts DESC, n DESC) FILTER (WHERE hardware IS NOT NULL))[1], MAX(hardware_changed) FROM i GROUP BY visitor_id ORDER BY visitor_id ' + UPDATE_VISITOR + '), ' +
+  'd AS (INSERT INTO devices (device_key, visitor_id, last_seen) SELECT DISTINCT ON (k) k, visitor_id, ts FROM (SELECT device_key k, visitor_id, ts, n FROM i UNION ALL SELECT android_key, visitor_id, ts, n FROM i) d WHERE k IS NOT NULL ORDER BY k, ts DESC, n DESC ' +
+  'ON CONFLICT (device_key) DO UPDATE SET visitor_id = excluded.visitor_id, last_seen = excluded.last_seen WHERE excluded.last_seen >= devices.last_seen) SELECT n FROM i';
 
 // Velocity for visitor, IP and linkedId; SQLite counts bounded rows in JavaScript, Postgres counts in SQL.
 const VELOCITY = { visitor: ['visitor_id', ['ip', 'country', 'linked_id']], ip: ['ip', []], linkedId: ['linked_id', ['ip', 'visitor_id']] };
@@ -393,10 +395,12 @@ export async function openPgStore(url) {
     const q = async (sql, values) => (await db.query(sql, values)).rows;
     return {
       async saveEvent(list) {
-        try { await q(PG_SAVE, turned(list.map(([e, webhookDue]) => [...eventRow(e, repeat.is(e)), webhookDue, ...visitorRow(e)]), PG_SAVE_COLUMNS)); }
+        let rows;
+        try { rows = await q(PG_SAVE, turned(list.map(([e, webhookDue, known]) => [...eventRow(e, repeat.is(e)), webhookDue, ...visitorRow(e), known]), PG_SAVE_COLUMNS)); }
         catch (error) { for (const [e] of list) repeat.forget(e.visitorId); throw error; }
         for (const [e] of list) saved?.push(e.visitorId);
-        return list.map(() => undefined);
+        const kept = new Set(rows.map(row => Number(row.n)));
+        return list.map((_, i) => ({ gone: !kept.has(i + 1) }));
       },
       async visitor(ids) {
         const found = new Map((await q('SELECT visitor_id, first_seen, last_seen, hardware, hardware_changed FROM visitors WHERE visitor_id = ANY($1::text[])', [ids])).map(row => [row.visitor_id, toVisitor(row)]));
@@ -438,7 +442,8 @@ export async function openPgStore(url) {
         if (event) await q(SQL.update, [requestId, column(event.linkedId), JSON.stringify(event)]);
         return event;
       },
-      async deleteVisitor(visitorId) { await q(SQL.deleteEventsForVisitor, [visitorId]); await q(SQL.deleteDevicesForVisitor, [visitorId]); return (await db.query(SQL.deleteVisitor, [visitorId])).rowCount; },
+      // The visitor first: once its row is gone no save adds an event, and what earlier ones added is seen by the next statements.
+      async deleteVisitor(visitorId) { const count = (await db.query(SQL.deleteVisitor, [visitorId])).rowCount; await q(SQL.deleteEventsForVisitor, [visitorId]); await q(SQL.deleteDevicesForVisitor, [visitorId]); return count; },
       // Batches keep a large first purge from holding up SQLite or hitting Postgres query_timeout.
       async deleteBefore(ts, seenBefore = 0) { repeat.purge(ts); const count = (await db.query(SQL.deleteBefore, [ts])).rowCount; if (count) signalCache.clear(); if (count < PURGE_BATCH) { await q(SQL.deleteOldVisitors, [seenBefore]); await q(SQL.deleteOldDevices, [seenBefore]); } return count; },
     };
@@ -457,7 +462,8 @@ export async function openPgStore(url) {
     const methods = lists(db, saved);
     return {
       ...methods,
-      saveEvent: (e, webhookDue = null) => wrap ? saveBatch([e, webhookDue]) : methods.saveEvent([[e, webhookDue]]),
+      // known: the visitor was read before; if it was deleted since, nothing is saved and the answer is { gone: true }.
+      saveEvent: (e, webhookDue = null, known = false) => wrap ? saveBatch([e, webhookDue, known]) : methods.saveEvent([[e, webhookDue, known]]).then(([answer]) => answer),
       visitor: id => wrap ? visitorBatch(id) : methods.visitor([id]).then(([answer]) => answer),
       velocity: o => wrap ? velocityBatch(o) : methods.velocity([o]).then(([answer]) => answer),
     };

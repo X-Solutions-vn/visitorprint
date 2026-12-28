@@ -29,7 +29,7 @@ the SYN of a real connection (passes in WSL with the Linux build of Node 26).
 throw-away schema: the Postgres store returns the same candidates, visits, events, velocity counts and search pages as SQLite
 for 200 events and 1,280 candidate queries, four processes starting together create the table once (without the advisory lock
 45 of 60 such starts failed), three opening a table from an older version add its new columns once, two
-servers on one database recognise each other's visitor, and simultaneous first visits handled by two processes get one
+servers on one database recognise each other's visitor, a visit under way while its visitor is deleted does not bring it back, and simultaneous first visits handled by two processes get one
 visitorId. Measured with two real server processes on one database, 40 pairs of simultaneous first visits from one /24, one
 to each process: 40 pairs got two visitorIds before the per-prefix lock, none with it. Visits with the token of a known visitor do not take the lock.
 `test/live.test.js` checks the replay of stored visits. `test/bench.test.js` checks the benchmark's dump parser and replay on made-up rows. The benchmark itself needs the data:

@@ -35,7 +35,8 @@ app.use('/fp', fp.handler);                       // Express, before any body pa
 ```
 
 Mounted, the backend's server owns the connections, so the server cannot read the TLS ClientHello itself: JA4 comes only from
-fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0f` come from `visitorprint/server` as well.
+fingerproxy or `ja4Header`. Its `requestTimeout` counts too: Node's 5 minutes let one address keep hundreds of MB of unfinished requests in
+memory, so lower it as far as the backend's uploads allow (`listen` uses 30 s). `openPgStore(url)` (Postgres), `openGeo` and `openP0f` come from `visitorprint/server` as well.
 
 Or in a container (runs as the user `node`, uid 1000; the database is in `/data`):
 
@@ -99,6 +100,8 @@ import { load } from '/agent.js';                 // behind a proxy: import from
 const agent = await load();                       // behind a proxy: load({ endpoint: '/fp' })
 const { requestId, visitorId, visitorFound, confidence, sealedResult } = await agent.get({ linkedId: 'order-42' });
 ```
+
+`get()` rejects when the server answers with an error, cannot be reached or has not answered within 10 s (browsers from before mid-2022, such as Safari 15, keep waiting).
 
 From the npm package, in a page built with a bundler, as with `@fingerprintjs/fingerprintjs-pro` (its other options, such as
 `apiKey` and `region`, are ignored). The agent still loads FingerprintJS and BotD from the server at `endpoint`, as

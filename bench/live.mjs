@@ -1,5 +1,6 @@
 // Replays stored visits whose visitor is known for certain, without their stored ID, and reports how often identify() finds the
-// same visitor. It only reads the database.
+// same visitor. It writes no visits, but opening the database of an older version adds the missing columns, tables and indexes,
+// as starting the server does.
 // Run: node bench/live.mjs visitorprint.db|postgres://... [--days 90] [--threshold 0.8] [--wide 0.95]
 // A visitor who cleared the stored ID before this server saw it counts as new, so some of "another visitor's" and "merged"
 // are the same person.

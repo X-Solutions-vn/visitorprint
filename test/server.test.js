@@ -589,6 +589,19 @@ test('the command stops with a message on a wrong environment', () => {
   } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
+test('an empty DB_FILE is the default file, not a temporary database', { timeout: 20000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'visitorprint-file-'));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../src/server.js', import.meta.url))], { cwd: dir, env: { SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOST: '127.0.0.1', PORT: '0', TOKEN_SECRET: 's', API_KEY: 'k', DB_FILE: '' }, stdio: ['ignore', 'pipe', 'inherit'] });
+  try {
+    await once(child.stdout, 'data');
+    assert.equal(existsSync(join(dir, 'visitorprint.db')), true);
+  } finally {
+    child.kill('SIGKILL');
+    await once(child, 'exit');
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
 test('a server error is logged with its reason, a client that leaves is not', async t => {
   const store = openStore(':memory:');
   const app = createServer({ store, tokenSecret: secret, apiKey });
@@ -619,6 +632,7 @@ test('a server error is logged with its reason, a client that leaves is not', as
 test('TLS: a connection that never finishes its request is closed', { timeout: 20000 }, async () => {
   const store = openStore(':memory:');
   const app = createServer({ store, tokenSecret: secret, apiKey, tls: { key, cert } });
+  assert.equal(app.server.requestTimeout, 30000);
   Object.assign(app.server, { headersTimeout: 300, requestTimeout: 300, connectionsCheckingInterval: 100 });
   try {
     const { port } = await app.listen();
@@ -626,6 +640,23 @@ test('TLS: a connection that never finishes its request is closed', { timeout: 2
     const raw = connect(port, '127.0.0.1', () => raw.write(hello));
     const half = tlsConnect({ port, host: '127.0.0.1', ca: cert, servername: 'localhost' }, () => half.write('POST /identify HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{'));
     await Promise.all([raw, half].map(socket => { socket.on('error', () => {}); socket.resume(); return new Promise(resolve => socket.on('close', resolve)); }));
+  } finally { await app.close(); store.close(); }
+});
+
+test('TLS: a ClientHello that drips in byte by byte is joined twice, not at every byte', { timeout: 20000 }, async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, tls: { key, cert } });
+  try {
+    const { port } = await app.listen();
+    const hello = readFileSync(new URL('./fixtures/edge-hello.bin', import.meta.url));
+    const socket = connect(port, '127.0.0.1').setNoDelay();
+    const answer = once(socket, 'data');
+    const concat = t.mock.method(Buffer, 'concat');
+    for (const byte of hello) { socket.write(Buffer.of(byte)); await new Promise(resolve => setImmediate(resolve)); }
+    await answer;
+    const joined = concat.mock.calls.map(call => call.arguments[0].length);
+    assert.ok(joined.length === 2 && joined[1] > 50, joined.length + ' joins');
+    socket.destroy();
   } finally { await app.close(); store.close(); }
 });
 

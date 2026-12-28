@@ -175,6 +175,8 @@ export function identify(options) {
     return queuedIdentify(options, store, key);
   }) : queuedIdentify(options, store, key);
   return run.then(async result => {
+    // The visitor was deleted meanwhile (Postgres only: on SQLite nothing runs between the lookup and the save): identify the visit as one that came after.
+    if (!result) return identify({ ...options, again: true });
     await result.committed;
     return { event: result.event, visitorToken: result.visitorToken };
   });
@@ -205,7 +207,7 @@ async function storedVisitor({ store, body, cookieToken, tokenSecret, oldTokenSe
 // highActivity: more events of the visitor in 24 hours than this flags it (Fingerprint flags its customer's top 2%); 0 = off.
 // matchLinkedId: also look among the visits of the signed-in account (body.linkedId) on any network. The browser sends it, so such a match is not verified either.
 // signals: hashed signals of a stored event, used by bench/live.mjs instead of hashing body.components.
-async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, oldTokenSecret = null, fullUrl = false, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, matchLinkedId = false, signals = null, highActivity = 100, webhookDue = null, stored = null }) {
+async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, oldTokenSecret = null, fullUrl = false, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, matchLinkedId = false, signals = null, highActivity = 100, webhookDue = null, stored = null, again = false }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
   signals ??= signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
   const prefix = ipPrefix(ip);
@@ -285,6 +287,8 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     }
   }
   visitor ??= visitorId && method !== 'new' ? await store.visitor(visitorId) : null;
+  // Found by its events or devices, but its row is gone: deleted a moment ago. Still so the second time: rows left without their visitor, which this visit writes again.
+  if (method !== 'new' && !visitor && !again) return null;
   const verified = method !== 'fuzzy' && !fuzzyToken;
   const bot = detectBot(body.botd);
   const counts = await velocity(store, { visitorId, ip, country: ipInfo?.country ?? null, linkedId }, now);
@@ -331,6 +335,7 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
     signals,
   };
   event.suspectScore = { result: suspectScore(event) };
-  const saved = await store.saveEvent(event, webhookDue);
+  const saved = await store.saveEvent(event, webhookDue, visitor !== null);
+  if (saved?.gone) return null;
   return { event, visitorToken: signToken(visitorId + (verified ? '' : FUZZY_MARK), tokenSecret), committed: saved?.committed };
 }
