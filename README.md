@@ -14,14 +14,14 @@ and an Android phone (Android 11: Chrome 159 and Mi Browser).
 ## Run
 
 ```sh
-npm install git+https://github.com/X-Solutions-vn/visitorprint.git#v0.1.0   # or, in a checkout: npm install
+npm install git+https://github.com/X-Solutions-vn/visitorprint.git#v0.1.1   # or, in a checkout: npm install
 # Once: two random secrets in .env. Keep the file and keep it out of git: a new TOKEN_SECRET voids every visitor ID stored in a browser.
 node -p "['TOKEN_SECRET', 'API_KEY'].map(name => name + '=' + require('crypto').randomBytes(32).toString('hex')).join('\n')" > .env
 TLS_KEY=key.pem TLS_CERT=cert.pem \
 node --env-file=.env node_modules/visitorprint/src/server.js   # in a checkout: src/server.js; https://0.0.0.0:8443, demo page at /
 ```
 
-With the variables already in the environment, `npx visitorprint` starts it too. `#v0.1.0` keeps you on that release; a commit in its place works as
+With the variables already in the environment, `npx visitorprint` starts it too. `#v0.1.1` keeps you on that release; a commit in its place works as
 well, and without it you get the newest `main`.
 
 Or start it inside a Node backend (an ES module, or CommonJS with `require('visitorprint/server')`), with the variables below as
@@ -40,7 +40,7 @@ fingerproxy or `ja4Header`. `openPgStore(url)` (Postgres), `openGeo` and `openP0
 Or in a container (runs as the user `node`, uid 1000; the database is in `/data`):
 
 ```sh
-docker run -d --restart unless-stopped -p 8080:8080 -v visitorprint:/data --env-file .env ghcr.io/x-solutions-vn/visitorprint:0.1.0   # .env as above
+docker run -d --restart unless-stopped -p 8080:8080 -v visitorprint:/data --env-file .env ghcr.io/x-solutions-vn/visitorprint:0.1.1   # .env as above
 ```
 
 The image is for amd64 and arm64. To build it yourself: `docker build -t visitorprint .` in a checkout.
@@ -57,7 +57,7 @@ point an uptime monitor or load balancer at it as well. It does not test writing
 | `TOKEN_SECRET_OLD` | previous secret while rotating `TOKEN_SECRET`: tokens and device IDs made with it are accepted and move to the new one on the next visit; remove it once visitors had time to return (a year at most, the life of the cookie). If the old secret leaked, do not set it: whoever has it could make valid tokens |
 | `FULL_URL=1` | keep the query and fragment of page URLs in events; by default they are cut because they can hold reset tokens or e-mail addresses |
 | `API_KEY` (required) | value of the `Auth-API-Key` header for the Server API |
-| `TLS_KEY`, `TLS_CERT` | PEM files. With TLS the server reads the ClientHello itself and records JA4; without it, plain HTTP on 8080 |
+| `TLS_KEY`, `TLS_CERT` | PEM files. With TLS the server reads the ClientHello itself and records JA4; without it, plain HTTP on 8080. Read once at start: restart the server after renewing the certificate |
 | `SEAL_KEY` | base64 32-byte AES key: the browser gets an encrypted `sealedResult`; open it with `unsealEventsResponse` from this package (see Use). Encrypted as Fingerprint Pro does it but marked with another header, so Fingerprint's own SDKs refuse it |
 | `WEBHOOK_URL`, `WEBHOOK_SECRET` | an `http://` or `https://` address without a user name or password: POST every event there, signed `fpjs-event-signature: v1=<hmac-sha256>`; a delivery that fails (no 2xx within 10 s; a redirect is not followed and counts as failed) is retried after 1 s, 5 s, 30 s, 5 min and 1 h, then logged. While 100 deliveries are still waiting for an answer, further events are sent a minute later, up to 100 at a time. Pending deliveries are kept in the database, so a restart does not lose them; one can arrive twice, so ignore a `requestId` you already have |
 | `TRUST_PROXY=n` | `n` reverse proxies sit in front: the client IP is the `n`-th `X-Forwarded-For` entry from the right (1 behind Cloudflare or a cloudflared tunnel); a port in the entry (`203.0.113.9:5000`) is dropped |
@@ -140,22 +140,22 @@ TypeScript types.
 An app is identified by the IDs its platform keeps for it. Two libraries send them, without dependencies: one for Android
 (API 21 and later, `sdk/android`) and one for iOS (15 and later, the Swift package at the repository's root).
 
-Android: download [visitorprint-0.1.0.aar](https://github.com/X-Solutions-vn/visitorprint/releases/download/v0.1.0/visitorprint-0.1.0.aar) into the
+Android: download [visitorprint-0.1.1.aar](https://github.com/X-Solutions-vn/visitorprint/releases/download/v0.1.1/visitorprint-0.1.1.aar) into the
 `libs` folder of the app's module and add it there; its manifest brings the `INTERNET` permission.
 
 ```kotlin
-dependencies { implementation(files("libs/visitorprint-0.1.0.aar")) }
+dependencies { implementation(files("libs/visitorprint-0.1.1.aar")) }
 ```
 
 To take it from Maven instead, publish it with `./gradlew publishToMavenLocal` in `sdk/android` (or `publish` with a repository of your own added to
-`build.gradle.kts`) and depend on `vn.xsolutions.visitorprint:visitorprint:0.1.0`.
+`build.gradle.kts`) and depend on `vn.xsolutions.visitorprint:visitorprint:0.1.1`.
 
 ```java
 VisitorPrint.Result r = VisitorPrint.identify(context, "https://your-site.example", "order-42"); // off the main thread
 ```
 
 iOS: in Xcode, File > Add Package Dependencies with this repository's URL; in a package,
-`.package(url: "https://github.com/X-Solutions-vn/visitorprint.git", exact: "0.1.0")` and `.product(name: "VisitorPrint", package: "visitorprint")`.
+`.package(url: "https://github.com/X-Solutions-vn/visitorprint.git", exact: "0.1.1")` and `.product(name: "VisitorPrint", package: "visitorprint")`.
 
 ```swift
 import VisitorPrint
@@ -165,7 +165,8 @@ let r = try await VisitorPrint.identify(endpoint: URL(string: "https://your-site
 Each sends the IDs below with the token of the last answer, keeps the new token (Android: a file in `getNoBackupFilesDir()`,
 left out of Auto Backup; iOS: the Keychain, this device only) and returns `requestId`, `visitorId`, `visitorFound`,
 `confidence` and `sealedResult`. On iOS neither `identifierForVendor` nor the Keychain can be read after a restart until the
-first unlock: `identify` then throws `VisitorPrint.Locked` rather than make a new visitor. An app can also post to `/identify` itself:
+first unlock: `identify` then throws `VisitorPrint.Locked` rather than make a new visitor. An app can also post to `/identify` itself,
+with `content-type: application/json` (anything else is answered `415`, so that another site's form cannot set a visitor's cookie):
 
 ```json
 { "components": {}, "device": { "mediaDrmId": "<hex>", "androidId": "<hex>", "idfv": "<UUID>" }, "stored": ["<token>"] }

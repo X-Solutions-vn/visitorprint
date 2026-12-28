@@ -24,6 +24,7 @@ const apiKey = 'test-api-key';
 const sealKey = randomBytes(32).toString('base64');
 
 function call(url, { method = 'GET', headers = {}, data, secure = false } = {}) {
+  if (data !== undefined) headers = { 'content-type': 'application/json', ...headers };
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const send = secure ? httpsRequest : request;
@@ -89,6 +90,23 @@ test('HTTP identify, cookie, API, validation, static files and proxy headers', a
   assert.equal(frame.status, 200);
   assert.match(frame.headers['content-type'], /^text\/html/);
   assert.match(frame.body, /hasStorageAccess\(\)[\s\S]*visitorprintStorageAccess/);
+});
+
+test('identify takes only JSON: a form on another site cannot give a visitor its own token', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey, rateLimit: 10 });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  const post = (type, data) => call(url + '/identify', { method: 'POST', headers: { 'content-type': type }, data });
+  const { token } = JSON.parse((await post('application/json', '{"components":{}}')).body);
+  const planted = JSON.stringify({ components: {}, stored: [token] });
+  for (const type of ['text/plain', 'text/plain; x=application/json', 'application/x-www-form-urlencoded', 'multipart/form-data; boundary=x', 'application/jsonp', '']) {
+    const answer = await post(type, planted);
+    assert.deepEqual([answer.status, answer.body, answer.headers['set-cookie']], [415, '{"error":"unsupported_media_type"}', undefined], type);
+  }
+  assert.equal((await fetch(url + '/identify', { method: 'POST', body: Buffer.from(planted) })).status, 415, 'no content type');
+  for (const type of ['application/json; charset=utf-8', 'Application/JSON ;charset=utf-8']) assert.equal((await post(type, planted)).status, 200, type);
+  assert.equal((await post('text/plain', planted)).status, 429, 'refused calls count for the rate limit');
 });
 
 test('matchLinkedId is off by default', async t => {
@@ -536,14 +554,27 @@ test('static files: brotli or gzip as accepted, an ETag, and 304 for a returning
   assert.equal((await call(url + '/agent.js', { headers: { 'if-none-match': plain.headers.etag } })).status, 200, 'another file, another ETag');
 });
 
+test('a long accept-encoding does not hold up the server', async t => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: secret, apiKey });
+  const { url } = await start(app);
+  t.after(async () => { await app.close(); store.close(); });
+  const accept = 'gzip ; q=1, x' + ' '.repeat(15000) + 'y';
+  assert.equal((await call(url + '/fp.esm.js', { headers: { 'accept-encoding': accept } })).headers['content-encoding'], 'gzip');
+  const started = performance.now();
+  for (let i = 0; i < 10; i++) await call(url + '/fp.esm.js', { headers: { 'accept-encoding': accept } });
+  assert.ok(performance.now() - started < 600, 'ten took ' + Math.round(performance.now() - started) + ' ms; each took over 100 when the time grew with the square of the length');
+});
+
 test('options that would silently turn a protection off are refused', async () => {
   const store = openStore(':memory:');
   try {
     const options = { store, tokenSecret: secret, apiKey };
-    for (const bad of [{ tokenSecret: 'change-me' }, { apiKey: 'change-me' }, { oldTokenSecret: 'change-me' }, { rateLimit: NaN }, { rateLimit: -1 }, { dailyLimit: NaN }, { retentionDays: NaN }, { highActivity: NaN }, { trustProxy: NaN }, { sealKey: 'abc' }, { webhook: { url: 'nowhere', secret: 's' } }, { webhook: { url: 'localhost:3000/hook', secret: 's' } }, { webhook: { url: 'ftp://127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://user:password@127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://127.0.0.1/' } }]) {
+    for (const bad of [{ tokenSecret: 'change-me' }, { apiKey: 'change-me' }, { oldTokenSecret: 'change-me' }, { rateLimit: NaN }, { rateLimit: -1 }, { rateLimit: null }, { rateLimit: '' }, { rateLimit: true }, { dailyLimit: null }, { retentionDays: false }, { trustProxy: '' }, { dailyLimit: NaN }, { retentionDays: NaN }, { highActivity: NaN }, { trustProxy: NaN }, { sealKey: 'abc' }, { webhook: { url: 'nowhere', secret: 's' } }, { webhook: { url: 'localhost:3000/hook', secret: 's' } }, { webhook: { url: 'ftp://127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://user:password@127.0.0.1/', secret: 's' } }, { webhook: { url: 'http://127.0.0.1/' } }]) {
       assert.throws(() => createServer({ ...options, ...bad }), TypeError, JSON.stringify(bad));
     }
     await createServer({ ...options, rateLimit: 0, retentionDays: 0, highActivity: 0, trustProxy: true, sealKey }).close();
+    await createServer({ ...options, trustProxy: false }).close();
   } finally { store.close(); }
 });
 
@@ -567,7 +598,7 @@ test('a server error is logged with its reason, a client that leaves is not', as
     const socket = connect(port, '127.0.0.1');
     await once(socket, 'connect');
     const seen = once(app.server, 'request');
-    socket.write('POST /identify HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{');
+    socket.write('POST /identify HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{');
     const [req] = await seen;
     socket.destroy();
     await new Promise(resolve => req.on('error', () => {}).on('close', resolve));
@@ -593,7 +624,7 @@ test('TLS: a connection that never finishes its request is closed', { timeout: 2
     const { port } = await app.listen();
     const hello = readFileSync(new URL('./fixtures/edge-hello.bin', import.meta.url));
     const raw = connect(port, '127.0.0.1', () => raw.write(hello));
-    const half = tlsConnect({ port, host: '127.0.0.1', ca: cert, servername: 'localhost' }, () => half.write('POST /identify HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{'));
+    const half = tlsConnect({ port, host: '127.0.0.1', ca: cert, servername: 'localhost' }, () => half.write('POST /identify HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n{'));
     await Promise.all([raw, half].map(socket => { socket.on('error', () => {}); socket.resume(); return new Promise(resolve => socket.on('close', resolve)); }));
   } finally { await app.close(); store.close(); }
 });

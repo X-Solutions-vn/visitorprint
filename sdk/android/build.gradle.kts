@@ -1,11 +1,11 @@
-// The Android library (README, Apps): ./gradlew publishToMavenLocal, then implementation("vn.xsolutions.visitorprint:visitorprint:0.1.0").
+// The Android library (README, Apps): ./gradlew publishToMavenLocal, then implementation("vn.xsolutions.visitorprint:visitorprint:0.1.1").
 plugins {
   id("com.android.library") version "9.5.3"
   `maven-publish`
 }
 
 group = "vn.xsolutions.visitorprint"
-version = "0.1.0"
+version = "0.1.1"
 
 android {
   namespace = "vn.xsolutions.visitorprint"

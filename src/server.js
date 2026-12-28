@@ -153,7 +153,7 @@ function pack(file, identity) {
 }
 // The first of br and gzip that accept-encoding lists without q=0; null = send it as is.
 function encoding(accept = '') {
-  const accepted = String(accept).split(',').map(part => part.trim().toLowerCase().split(/\s*;\s*/)).filter(([, q]) => !/^q=0(\.0*)?$/.test(q ?? '')).map(([name]) => name);
+  const accepted = String(accept).split(',').map(part => part.toLowerCase().split(';').map(value => value.trim())).filter(([, q]) => !/^q=0(\.0*)?$/.test(q ?? '')).map(([name]) => name);
   return ['br', 'gzip'].find(name => accepted.includes(name)) ?? null;
 }
 
@@ -180,9 +180,9 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
   if (!store || !tokenSecret || !apiKey) throw new TypeError('store, tokenSecret and apiKey are required');
   // The value an older README showed: anyone can read it there, then the events, or sign visitor tokens.
   if ([tokenSecret, apiKey, oldTokenSecret].includes('change-me')) throw new TypeError('tokenSecret, oldTokenSecret and apiKey must be secrets of your own, not change-me');
-  // Refused here: NaN would turn the rate limit or the retention off, and a wrong key would fail every visit.
+  // Refused here: NaN or null would turn the rate limit or the retention off, and a wrong key would fail every visit.
   for (const [name, value] of Object.entries({ trustProxy, rateLimit, dailyLimit, highActivity, retentionDays })) {
-    if (value !== undefined && !(value >= 0)) throw new TypeError(name + ' must be a number, 0 or more');
+    if (value !== undefined && !(typeof value === 'number' ? value >= 0 : name === 'trustProxy' && typeof value === 'boolean')) throw new TypeError(name + ' must be a number, 0 or more');
   }
   if (sealKey) { try { seal({}, sealKey); } catch { throw new TypeError('sealKey must be 32 bytes, or their base64'); } }
   if (webhook) {
@@ -248,6 +248,8 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
         const ip = forwarded.length ? withoutPort(forwarded[Math.max(0, forwarded.length - hops)]) : (req.socket.fpRemoteAddress ?? req.socket.remoteAddress ?? null);
         const wait = limiter?.(ip);
         if (wait) { json(429, { error: 'too_many_requests' }, { 'retry-after': String(wait) }); return; }
+        // Another site's form can post here, but never as JSON (that needs CORS): its token would set this visitor's cookie.
+        if (!/^application\/json\s*(;|$)/i.test(req.headers['content-type'] ?? '')) { json(415, { error: 'unsupported_media_type' }); return; }
         const read = await readJson(req, 262144, json);
         if (!read) return;
         if (read.invalid) { json(400, { error: 'invalid_json' }); return; }
