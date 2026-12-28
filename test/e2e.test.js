@@ -153,9 +153,12 @@ test('smart signals from the agent: overrides hidden behind a patched toString, 
   await ctx.close();
   const plainContext = await human.newContext({ ignoreHTTPSErrors: true });
   const plain = await visit(plainContext);
+  const page = await plainContext.newPage();
+  const renderer = await page.evaluate(() => { const gl = document.createElement('canvas').getContext('webgl'); return gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL); });
   await plainContext.close();
   assert.deepEqual(plain.ev.antiDetectBrowser, { result: false, apis: [] });
-  assert.deepEqual(plain.ev.virtualMachine, { result: false });
+  // A CI machine has no GPU, so there it is a virtual machine.
+  assert.deepEqual(plain.ev.virtualMachine, { result: /SwiftShader|Basic Render/.test(renderer) }, renderer);
   assert.deepEqual(plain.ev.privacySettings, { result: false });
   // Playwright listens to the console over CDP, as DevTools do.
   assert.deepEqual(plain.ev.developerTools, { result: true });

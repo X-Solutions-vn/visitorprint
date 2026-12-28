@@ -22,10 +22,32 @@ jobs:
         with:
           node-version: 26
       - run: npm ci --ignore-scripts
-      # The browser tests need a real GPU and Windows fonts: run npm test on a PC with Edge.
+      # The browser tests run below, on Windows.
       - run: node --test $(ls test/*.test.js | grep -v e2e)
         env:
           TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/postgres
+  browsers:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: npm ci --ignore-scripts
+      # The runner brings Edge. Brave is left out: it has no build to download at a fixed version and checksum here.
+      - run: npx playwright-core install firefox webkit
+      - name: fingerproxy 1.2.3
+        run: |
+          curl -fsSL --retry 3 -o fingerproxy.exe https://github.com/wi1dcard/fingerproxy/releases/download/v1.2.3/fingerproxy_windows_amd64.exe
+          echo "70822b85e5630b1be9a7edc3a250be2e7a8909ec3fb4a5bf5d9838ca7a7db3f7  fingerproxy.exe" | sha256sum -c
+      - name: Browser tests; a skipped one fails, or a missing browser would pass
+        run: |
+          FINGERPROXY_BIN="$PWD/fingerproxy.exe" node --test --test-reporter=tap --test-skip-pattern=Brave test/e2e.test.js test/proxy.e2e.test.js | tee tests.tap
+          ! grep '# SKIP' tests.tap
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 10
