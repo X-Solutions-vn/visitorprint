@@ -1,6 +1,6 @@
 {
   "name": "visitorprint",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Self-hosted FingerprintJS Pro-style visitor identification",
   "license": "SEE LICENSE IN NOTICE",
   "type": "module",
