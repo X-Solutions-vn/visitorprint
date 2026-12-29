@@ -127,8 +127,8 @@ const SUSPECT_WEIGHTS = [
 ];
 export const suspectScore = event => SUSPECT_WEIGHTS.reduce((sum, [fired, weight]) => sum + (fired(event) ? weight : 0), 0);
 
-// Smart signals from the browser: its WebGL renderer, and the agent's checks (sent outside components, so they never change
-// the visitor's signals). null = cannot tell (no WebGL, an agent without checks).
+// Smart signals from the browser: its WebGL renderer, and the agent's checks (sent outside components; only canvasNoise changes
+// a signal: see signalsFrom). null = cannot tell (no WebGL, an agent without checks).
 const INPUT = ['moves', 'clicks', 'keys', 'touches', 'synthetic'];
 export function browserSignals(components, checks) {
   checks = checks !== null && typeof checks === 'object' ? checks : {};
@@ -209,7 +209,7 @@ async function storedVisitor({ store, body, cookieToken, tokenSecret, oldTokenSe
 // signals: hashed signals of a stored event, used by bench/live.mjs instead of hashing body.components.
 async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = null, http2 = null, headerOrder = null, ja4h = null, ja4t = null, ipInfo = null, tcp = null, cookieToken = null, tokenSecret, oldTokenSecret = null, fullUrl = false, now = Date.now(), threshold = THRESHOLD, wideThreshold = WIDE_THRESHOLD, candidateDays = 30, matchLinkedId = false, signals = null, highActivity = 100, webhookDue = null, stored = null, again = false }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body) || body.components === null || typeof body.components !== 'object' || Array.isArray(body.components)) throw new TypeError('invalid body');
-  signals ??= signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder });
+  signals ??= signalsFrom({ components: body.components, ja4, userAgent, http2, headerOrder, canvasNoise: body.checks?.canvasNoise });
   const prefix = ipPrefix(ip);
   const linkedId = typeof body.linkedId === 'string' ? body.linkedId.slice(0, 256) : null;
   let visitorId = stored?.visitorId ?? null, method, score, fuzzyToken = stored?.fuzzyToken ?? false, visitor = stored?.visitor ?? null;
@@ -270,7 +270,7 @@ async function identifyNow({ store, body, ip = null, userAgent = null, ja4 = nul
       m = near;
       if (!handheld && near.score < 1 && signals.canvas) {
         const wideCandidates = await store.candidates({ ipPrefix: null, ja4, asn: ipInfo?.asn ?? null, since, perVisitor: 3, heavyKey, wideKey });
-        const wide = bestMatch(signals, wideCandidates, Math.max(threshold, wideThreshold), WIDE_GATES);
+        const wide = bestMatch(signals, wideCandidates, Math.max(threshold, wideThreshold), WIDE_GATES, { lone: !near.visitorId });
         // A closer candidate that missed its bar must not hide a match on this network.
         if ((wide.visitorId || !near.visitorId) && wide.score > near.score) m = wide;
       }

@@ -91,6 +91,7 @@ const RETURNS = {
   'time zone, language and window': [{}, { ...trip, ...japanese, ...monitor }],
   'back home with the stored ID from a trip': [{}, { ...trip, ip: AWAY, token: true }, {}],
   'Office installed': [{}, office],
+  'private window that hides fonts, another network': [{}, { fonts: [], ip: AWAY }],
   'one small program with a font installed': [{ moreFonts: ['a'] }, { moreFonts: ['a', 'b'] }],
   'Office installed and a monitor': [{}, { ...office, ...monitor }],
   'PDF viewer off': [{}, { plugins: [], pdfViewerEnabled: false }],
@@ -189,6 +190,7 @@ const MERGED = {
   'PC of the same model with the same software, neighbour': [{}, { ip: NEIGHBOUR }],
   'PC of the same model with the same software, another network': [{}, { ip: AWAY }],
   'PC of the same model with another monitor, another network': [{}, { ...monitor, ip: AWAY }],
+  'PC of the same model with other fonts of the 50 that FingerprintJS checks, another network': [{}, { fonts: ['x'], ip: AWAY }],
   'phone of the same model behind one address': [android, android],
 };
 

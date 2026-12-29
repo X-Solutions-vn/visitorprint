@@ -90,7 +90,7 @@ without checks, no IP list for it):
 | `behavior` | not one of Fingerprint's: mouse, touch and keyboard input on the page between `load()` and `get()`, as counts `{ moves, clicks, keys, touches, synthetic }` (never which key or where). `synthetic` counts input events a page script dispatched itself, as form-filling scripts do. Adds nothing to the suspect score |
 | `suspectScore` | `{ result }`: the sum of Fingerprint's published web weights for the signals that fired: virtual machine, Tor, data-center proxy and email spam 14, attack source 13, tampering, anti-detect browser and developer tools 8, bot 7, privacy settings, residential proxy and high activity 6, incognito, public VPN and relay 4, timezone mismatch 3 (velocity and the OS-mismatch VPN method do not count, as in Fingerprint) |
 
-The agent sends its checks next to the components, not in them, so they never change the visitor's signals. Measured on
+The agent sends its checks next to the components, not in them. Only one changes the visitor's signals: a canvas with noise is compared as "has noise" (see [Matching](matching.md)). Measured on
 one PC through the agent and server: Edge 159 with `--disable-gpu` renders WebGL with SwiftShader (`virtualMachine: true`),
 with its GPU `false`. A `console.table` took 0 ms in Edge 159 and Firefox 159 and 2-5 ms with DevTools open, and also under
 Playwright on Edge and WebKit, which listen to the console (Playwright's Firefox does not). The canvas came back changed in

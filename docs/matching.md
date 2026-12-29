@@ -12,7 +12,7 @@ Part of the [visitorprint documentation](../README.md).
    From another address of the same /24, where a colleague's PC of the same model is as likely as the visitor, another number of CPU cores never matches in any browser, and at most one of these groups may have changed: fonts, screen, time zone and languages. On the same address at most two of them may. At equal scores the visitor last seen on the same IP address wins. A candidate last seen more than 30 days ago needs a score ≥ 0.90 on the same address and ≥ 0.95 on another. For Brave (named in its client hints;
    its User-Agent is Chrome's) the signals it randomises per session are left out: canvas, audio, plugins, CPU count and
    memory. A candidate from the same /24 needs a
-   score ≥ 0.80; one that shares only the ASN or the JA4 needs ≥ 0.95 and the same time zone, languages, CPU core count and additional fonts (`moreFonts`), because thousands of browsers share those (see
+   score ≥ 0.80; one that shares only the ASN or the JA4 needs ≥ 0.95 (or, below that, FingerprintJS's font list or the screen resolution as the only difference and no other visitor looked up within 0.10) and the same time zone, languages, CPU core count and additional fonts (`moreFonts`), because thousands of browsers share those (see
    [Accuracy](#accuracy)), so those are looked up, through an index, among visits with the visitor's browser and canvas only (when both
    visits have a canvas, 0.95 needs both). A visit without a canvas (Safari 17+, Brave) is not looked up on other networks: it has too few signals left to tell two machines of one model apart. On every network the newest 1,000 visits sharing all heavy signals (browser, canvas, WebGL, audio, fonts, font preferences, JA4) are read first, then the newest 1,000 of the network; the best 500 are compared. A busy network therefore neither pushes a returning visitor out nor slows the lookup (see [Performance](performance.md)). A returning visitor whose heavy signals changed is found only among those newest 1,000 visits of its network. The best score that passes its bar reuses the old ID.
    Phones and tablets (a mobile User-Agent, or a Mac or
@@ -26,6 +26,7 @@ Part of the [visitorprint documentation](../README.md).
    With `MATCH_LINKED_ID=1` the earlier visits of the same `linkedId` are candidates too, on any network and for phones: the score needs ≥ 0.80 (≥ 0.90 after 30
    days) and the hardware rules above still apply. An account seen on more than 10 visitors is ignored (a shared login). The browser sends `linkedId`, so such a
    match has `verified: false`. Two devices of one model on one account get one visitorId.
+   Noise that an extension or a browser setting adds to the canvas differs from visit to visit, so a canvas that reads back altered (`checks.canvasNoise`) is compared as "has noise", not by its picture.
 3. **New ID** otherwise, confidence = 1 − best score.
 
 `verified` in the event is `false` when the visit was linked to the visitor by similarity only: a fuzzy match, or a stored
@@ -63,10 +64,10 @@ in an incognito window or after clearing site data. Shares of the 22,667 visits 
 | --- | --- | --- | --- | --- | --- |
 | Same /24 only (no JA4), 0.80 | 72.7% | 1.5% | 25.8% | 2.8% | 4.42 |
 | Same /24, ASN or JA4, all at 0.80 | 77.6% | 10.0% | 12.3% | 14.2% | 2.77 |
-| **Same /24 at 0.80, ASN or JA4 only at 0.95 (default)** | **82.0%** | **1.8%** | 16.3% | 3.7% | 3.22 |
-| Same /24 at 0.80, ASN or JA4 only at 0.90 | 81.8% | 4.5% | 13.7% | 6.5% | 2.92 |
-| Same /24 at 0.85, ASN or JA4 only at 0.95 | 80.8% | 1.7% | 17.4% | 3.6% | 3.37 |
-| Same /24 at 0.75, ASN or JA4 only at 0.95 | 83.0% | 2.0% | 15.0% | 4.1% | 3.06 |
+| **Same /24 at 0.80, ASN or JA4 only at 0.95 (default)** | **82.8%** | **1.8%** | 15.4% | 3.8% | 3.11 |
+| Same /24 at 0.80, ASN or JA4 only at 0.90 | 82.3% | 4.5% | 13.3% | 6.5% | 2.85 |
+| Same /24 at 0.85, ASN or JA4 only at 0.95 | 81.7% | 1.8% | 16.6% | 3.7% | 3.26 |
+| Same /24 at 0.75, ASN or JA4 only at 0.95 | 83.8% | 2.1% | 14.1% | 4.2% | 2.96 |
 
 Candidates from other networks are looked up by browser and canvas in every row, as the server does.
 "First visits merged" is the share of 2,273 first visits (or returns after 30+ days) given an existing browser's ID. For
@@ -78,17 +79,23 @@ ASN, and the browser family in place of the JA4 (every user of a browser is a ca
 browsers; phones match only on their own address on IPv4, their /64 on IPv6). A browser that keeps its storage keeps its ID;
 the table is the worst case.
 
+Accepting a lone change of the fonts or the screen on another network brought 82.0% to 82.8% (196 visits found, 7 lost; first visits merged 3.7% to 3.8%). It was chosen on this
+dataset, but it also helped in each half of the browsers replayed alone (83.4% to 84.4%, 80.1% to 80.9%) and with visits every 1, 7 or 14 days (0.4 to 1.3 points). Tried and
+not used: the same for plugins (139 visits found, 90 lost), and a changed canvas on another network, whose gain came almost only from
+32 browsers that alter their canvas. The dataset does not say which browsers do that. Picked afterwards (three or more canvases, at least half the fingerprints with one no other browser has)
+and compared by their noise, they would bring the 82.8% to 84.8%; that is an estimate, not in the table.
+
 The 0.95 bar costs returning visitors on a new network: on the Edge test fixture a trip abroad (timezone, language and locale
-changed) scores 0.92 and a private window hiding fonts 0.93, so on another network without the stored ID they get a new
+changed) scores 0.92 and a browser update that changes the audio 0.93, so on another network without the stored ID they get a new
 visitorId; on the same /24 they still match. Live browsers (end-to-end tests, one PC): Edge, Firefox and WebKit each
 re-identified themselves after a timezone/locale/window change (0.88-0.93) and in private windows, and were never merged with
 each other. Six Chrome versions on that PC (151 to 161, automated, one JA4 family): updates changed only the audio (151 to 153) and canvas (157 to 159) signals; the worst pair, 151 against 159, scores 0.84, which the 0.80 bar accepts on the same /24.
 
-`test/cases.test.js` states for 134 situations whether a visitor without its stored ID is recognised: updates of the browser, the
+`test/cases.test.js` states for 136 situations whether a visitor without its stored ID is recognised: updates of the browser, the
 system and the graphics driver, a second graphics card, monitors, trips, VPNs, installed fonts, private windows, phones, long
-breaks, and other machines of the same model. Of these, 77 returning visitors keep their visitorId and 39 strangers get their own; the other 18
+breaks, and other machines of the same model. Of these, 78 returning visitors keep their visitorId and 39 strangers get their own; the other 19
 are listed as known limits: 14 returning visitors that get a new visitorId (such as a browser update on another network, a memory upgrade, or a
-phone that moved from Wi-Fi to mobile data) and 4 pairs of strangers that share one (such as two phones of one model behind one
+phone that moved from Wi-Fi to mobile data) and 5 pairs of strangers that share one (such as two phones of one model behind one
 address). They stay because joining the first kind would join strangers with a machine of the same model, and because the second kind sends the same signals.
 With `MATCH_LINKED_ID=1` and a signed-in account 12 of the 14 keep their visitorId; the other two are changed hardware (more memory, a second graphics card
 together with a monitor).

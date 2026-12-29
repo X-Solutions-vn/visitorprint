@@ -155,13 +155,46 @@ test('a candidate from the same /24 needs 0.80, one sharing only the ASN or JA4 
       return (await identify({ store, body, ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now })).event;
     };
     const home = await visit('203.0.113.7');
-    const away = await visit('198.51.100.7', c => { c.fonts.value = []; }); // private window hiding fonts: about 0.93
+    const away = await visit('198.51.100.7', c => { c.audio.value = 1; }); // a browser update: about 0.93
     assert.equal(away.method, 'new');
     assert.notEqual(away.visitorId, home.visitorId);
     const travelled = c => { c.timezone.value = 'Asia/Tokyo'; c.languages.value = [['ja-JP']]; c.dateTimeLocale.value = 'ja-JP'; }; // about 0.92
     assert.equal((await visit('203.0.113.8', travelled)).visitorId, home.visitorId);
     // The best score that passes its bar wins: an identical visitor sharing the JA4 beats the 0.93 one on this /24.
     assert.equal((await visit('198.51.100.8')).visitorId, home.visitorId);
+  } finally { store.close(); }
+});
+
+test('on another network a visit that differs in fonts or screen alone matches when no other visitor is near', async () => {
+  const visits = async (...changes) => {
+    const store = openStore(':memory:');
+    try {
+      const events = [];
+      for (const [i, components] of changes.entries()) {
+        const body = structuredClone(fixture);
+        for (const [name, value] of Object.entries(components)) body.components[name] = { value };
+        events.push((await identify({ store, body, ip: `198.51.${i}.7`, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', ipInfo: { asn: 64500 }, userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now: now + i })).event);
+      }
+      return events;
+    } finally { store.close(); }
+  };
+  const [first, back] = await visits({}, { fonts: [] });
+  assert.deepEqual([back.method, back.visitorId, back.verified], ['fuzzy', first.visitorId, false]);
+  // Two visitors as near as each other (audio keeps them apart): no telling which one came back.
+  const [a, b, unclear] = await visits({ audio: 1, fonts: ['a'] }, { audio: 2, fonts: ['a'] }, { audio: 1, fonts: ['b'] });
+  assert.equal(new Set([a, b, unclear].map(event => event.visitorId)).size, 3);
+  for (const other of [{ audio: 1 }, { canvas: 1 }, { webGlExtensions: 1 }, { fonts: [], plugins: [] }, { fonts: [], moreFonts: ['x'], timezone: 'Asia/Tokyo' }])
+    assert.equal((await visits({}, other))[1].method, 'new', Object.keys(other).join());
+});
+
+test('a canvas with noise counts as noise, whatever picture it gives', async () => {
+  const store = openStore(':memory:');
+  try {
+    const visit = async (canvas, canvasNoise, ip) => (await identify({ store, body: { ...structuredClone(fixture), components: { ...fixture.components, canvas: { value: canvas } }, checks: { canvasNoise } }, ip, ja4: 't13d1516h2_8daaf6152771_cca3cc876f32', userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now })).event;
+    const first = await visit('picture 1', 12, '203.0.113.7');
+    assert.equal((await visit('picture 2', 200, '198.51.100.7')).visitorId, first.visitorId);
+    assert.equal((await visit('picture 3', 0, '192.0.2.7')).method, 'new', 'no noise: another canvas');
+    assert.equal(signalsFrom({ components: {}, canvasNoise: 12 }).canvas, undefined, 'no canvas sent, none made up');
   } finally { store.close(); }
 });
 
@@ -449,6 +482,8 @@ test('objects where the browser sends text or a number are ignored, not an error
       const { event } = await identify({ store, body, ip: '203.0.113.7', userAgent, tokenSecret: secret, now });
       assert.deepEqual([event.visitorFound !== undefined, event.virtualMachine], [true, { result: false }], name);
     }
+    const { event } = await identify({ store, body: { ...structuredClone(fixture), checks: { canvasNoise: odd } }, ip: '203.0.113.7', userAgent: 'Mozilla/5.0 Edge', tokenSecret: secret, now });
+    assert.equal(event.privacySettings, null);
   } finally { store.close(); }
 });
 
@@ -477,8 +512,8 @@ test('smart signals: virtual machine, developer tools, privacy settings, anti-de
     // bot 7, anti-detect 8, VM 14, devtools 8, privacy 6, attack source 13, tor 14, data center proxy 14
     assert.deepEqual(flagged.event.suspectScore, { result: 84 });
     assert.deepEqual(flagged.event.tampering, plain.event.tampering, 'tampering reasons are unchanged');
-    const withoutGpu = ({ webGlBasics, gpu, gpuKind, ...signals }) => signals;
-    assert.deepEqual(withoutGpu(flagged.event.signals), withoutGpu(plain.event.signals), 'checks are not signals');
+    const others = ({ webGlBasics, gpu, gpuKind, canvas, ...signals }) => signals;
+    assert.deepEqual(others(flagged.event.signals), others(plain.event.signals), 'checks change no signal but the canvas');
 
     const quiet = await run({ ...structuredClone(fixture), checks: { devtoolsMs: 0, canvasNoise: 0, overridden: [] } }, { ipInfo: { anonymous: ['residential_proxy'] } });
     assert.deepEqual([quiet.event.developerTools, quiet.event.privacySettings, quiet.event.antiDetectBrowser, quiet.event.proxy], [{ result: false }, { result: false }, { result: false, apis: [] }, { result: true, details: { proxyType: 'residential' } }]);

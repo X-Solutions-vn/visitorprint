@@ -20,6 +20,10 @@ export const THRESHOLD = 0.8;
 export const MIN_OVERLAP = 0.7;
 // For candidates from another network that share only the ASN or the JA4 with the visitor (thousands of browsers do).
 export const WIDE_THRESHOLD = 0.95;
+// Below WIDE_THRESHOLD a candidate still matches when one of these is all that changed and every other visitor looked up scores at least LONE_MARGIN less.
+// Chosen on bench/fpstalker.mjs: fonts and screen found 196 more returning visits and lost 7; plugins alone found 139 and lost 90.
+const LONE_CHANGES = ['fonts', 'screenResolution'];
+const LONE_MARGIN = 0.1;
 // For candidates last seen more than 30 days ago: a machine gone that long has usually changed, so a similar one is more likely a stranger.
 export const RETURN_THRESHOLD = 0.9;
 // Brave randomises these per site and session (measured on Brave 1.101: they change in every new profile and private window,
@@ -44,7 +48,7 @@ export function gpuOf(basics) {
     : /hd graphics|iris|^radeon(?: vega \d+)?(?: \d{3}m)?(?: graphics)?$|^arc(?: graphics)?$/.test(model) ? 'integrated' : null;
   return { model: chip ? model + ' ' + chip : model, kind };
 }
-export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } = {}) {
+export function signalsFrom({ components, ja4, userAgent, http2, headerOrder, canvasNoise } = {}) {
   const signals = {};
   const brave = Array.isArray(components?.userAgentData?.value?.brands) && components.userAgentData.value.brands.includes('Brave');
   if (components && typeof components === 'object') {
@@ -56,6 +60,8 @@ export function signalsFrom({ components, ja4, userAgent, http2, headerOrder } =
       else if (['canvas', 'webGlExtensions'].includes(name) && typeof component?.hash === 'string' && /^[0-9a-f]{12}$/.test(component.hash)) signals[name] = component.hash;
     }
   }
+  // Noise added to what a canvas reads back changes from visit to visit: that there is noise stays, the picture does not.
+  if (Number.isInteger(canvasNoise) && canvasNoise > 0 && signals.canvas) signals.canvas = h12('noise');
   const emulated = EMULATED_UA.test(userAgent) && typeof components?.platform?.value === 'string' && (components.userAgentData?.value ? /^(?:Win|Mac)/ : /^Win/).test(components.platform.value);
   const { model, kind } = gpuOf(components?.webGlBasics?.value);
   if (model) signals.gpu = h12(model);
@@ -119,8 +125,8 @@ export function similarity(a, b, gates = [], sameAddress = null) {
   const score = total ? equal / total : 0;
   return otherCard ? (score === 1 ? THRESHOLD : 0) : score;
 }
-export function bestMatch(signals, candidates, threshold = THRESHOLD, gates = [], { sameAddress = () => null, recent = -Infinity } = {}) {
-  let visitorId = null, score = 0, home = false;
+export function bestMatch(signals, candidates, threshold = THRESHOLD, gates = [], { sameAddress = () => null, recent = -Infinity, lone = false } = {}) {
+  let visitorId = null, score = 0, home = false, found = null, second = 0;
   for (const candidate of candidates) {
     const { visitorId: candidateId, signals: candidateSignals } = candidate;
     let shared = 0, visitTotal = 0, candidateTotal = 0;
@@ -135,8 +141,15 @@ export function bestMatch(signals, candidates, threshold = THRESHOLD, gates = []
     const here = sameAddress(candidate);
     const candidateScore = similarity(signals, candidateSignals, gates, here);
     if (candidate.ts < recent && candidateScore < (here === false ? WIDE_THRESHOLD : RETURN_THRESHOLD)) continue;
-    if (visitorId === null || candidateScore > score || (candidateScore === score && here && !home)) { score = candidateScore; visitorId = candidateId; home = here !== false; }
+    if (visitorId === null || candidateScore > score || (candidateScore === score && here && !home)) {
+      if (candidateId !== visitorId) second = score;
+      score = candidateScore; visitorId = candidateId; home = here !== false; found = candidateSignals;
+    } else if (candidateId !== visitorId && candidateScore > second) second = candidateScore;
     if (score === 1 && home) break;
+  }
+  if (lone && score > 0 && score < threshold && score - second >= LONE_MARGIN) {
+    const changed = Object.keys({ ...signals, ...found }).filter(key => WEIGHTS[key] !== 0 && signals[key] !== found[key]);
+    if (changed.length === 1 && LONE_CHANGES.includes(changed[0])) return { visitorId, score };
   }
   return score >= threshold ? { visitorId, score } : { visitorId: null, score };
 }
