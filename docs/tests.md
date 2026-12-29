@@ -36,6 +36,13 @@ to each process: 40 pairs got two visitorIds before the per-prefix lock, none wi
 download `extension1.txt.tar.gz` and `extension2.txt.tar.gz` from the FP-Stalker repository (AGPL-3.0; the data is not copied
 here), extract them and run `node bench/fpstalker.mjs extension1.txt extension2.txt [--threshold 0.8] [--wide 0.95]`
 (about 15 seconds on one PC).
+Four more scripts in `bench` need no data. `node bench/matrix.mjs` identifies 16,536 made-up cases (10 devices, 18 changes alone and in pairs, 4 networks,
+3 absences, and second machines) and counts returning visitors that keep their visitorId and strangers that get their own; `--failed` lists the others.
+`node bench/site.mjs` simulates a site of 3,300 machines for 60 days and shows how many get another machine's visitorId at home, in an office, in a
+computer room and on mobile data. The cases and the mix of machines are assumptions: use both to compare two versions of the code, not as the accuracy on
+real visitors. `node bench/browsers.mjs` changes the time zone, language, window, zoom and settings of the real browsers of this PC, and
+`node bench/load.mjs [--events 100000] [--postgres url]` measures visits per second and latency of a server process over HTTP. `test/bench.test.js` runs
+small versions of the first two; the other two are not part of `npm test`.
 `test/client.test.js` checks the npm package through its names (`visitorprint`, `visitorprint/server`, `visitorprint/agent`): the server
 mounted under a path of a backend's own server, every client call against it with the errors it gets, sealed results with key
 rotation and the webhook's signature. Not part of `npm test`, the package was also installed from `npm pack` into an empty
