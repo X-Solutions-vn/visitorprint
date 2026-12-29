@@ -244,7 +244,7 @@ The rules, thresholds and reasons: [docs/matching.md](docs/matching.md).
 
 On the public FP-Stalker dataset, with cookie and storage wiped before every visit, 82.8% of returning visits get their visitorId back, 1.8% another
 browser's and 15.4% a new one. A browser that keeps its storage keeps its ID, so this is the worst case. Live traffic was not measured; once a server has
-visits, `node bench/live.mjs visitorprint.db` does it. Method, other settings and 136 single situations: [docs/matching.md](docs/matching.md#accuracy).
+visits, `node bench/live.mjs visitorprint.db` does it. Method, other settings and 139 single situations: [docs/matching.md](docs/matching.md#accuracy).
 
 ## Network signals
 

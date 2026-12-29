@@ -85,6 +85,34 @@ test('heavy key finds visitor behind 1500 newer network events by prefix and IP'
   } finally { store.close(); }
 });
 
+test('by ASN or JA4 a visitor is found behind 1500 newer events of its machine model that share only the other one', () => {
+  const store = openStore(':memory:');
+  try {
+    const signals = { uaFamily: 'u', canvas: 'c', fonts: 'f' };
+    const keys = matchKeys(signals), add = (visitorId, timestamp, asn, ja4) => store.saveEvent(ev({ requestId: visitorId, visitorId, timestamp, ipPrefix: 'other', ja4, ipInfo: { asn }, signals }));
+    add('rare-asn', 1, 7, 'none');
+    add('rare-ja4', 2, 9, 'jaR');
+    for (let i = 0; i < 1500; i++) add('new-' + i, i + 3, 8, 'jaA');
+    const ids = o => store.candidates({ since: 0, perVisitor: 3, limit: 5000, ...keys, ...o }).map(c => c.visitorId);
+    assert.equal(ids({ asn: 7, ja4: 'jaA' }).includes('rare-asn'), true);
+    assert.equal(ids({ asn: 8, ja4: 'jaR' }).includes('rare-ja4'), true);
+    assert.deepEqual(ids({ asn: 7, ja4: 'jaR' }), ['rare-asn', 'rare-ja4'], 'the same ASN ranks before the same JA4');
+  } finally { store.close(); }
+});
+
+test('trimVisitor deletes the events of a visitor in batches and leaves its row to deleteVisitor', () => {
+  const store = openStore(':memory:');
+  try {
+    for (let i = 0; i < 120; i++) store.saveEvent(ev({ requestId: 'busy-' + i, visitorId: 'busy', timestamp: i }));
+    store.saveEvent(ev({ requestId: 'other', visitorId: 'other' }));
+    assert.deepEqual([1, 2, 3, 4].map(() => store.trimVisitor('busy')), [50, 50, 20, 0]);
+    assert.notEqual(store.visitor('busy'), null);
+    assert.equal(store.deleteVisitor('busy'), 1);
+    assert.equal(store.visitor('busy'), null);
+    assert.equal(store.visits('other').length, 1);
+  } finally { store.close(); }
+});
+
 test('visits ordering and limits', () => {
   const store = openStore(':memory:');
   try {

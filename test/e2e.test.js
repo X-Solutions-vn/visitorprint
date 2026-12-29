@@ -83,6 +83,27 @@ test('cookie cleared -> restored from localStorage; cookie + localStorage cleare
   await ctx.close();
 });
 
+test('two tabs opened together at a first visit are both verified, and so is the next visit', async () => {
+  const store = openStore(':memory:');
+  const app = createServer({ store, tokenSecret: 'e2e', apiKey: API, tls: TLS });
+  const { port } = await app.listen(0, '127.0.0.1');
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  try {
+    // A slow answer: without waiting for each other both tabs would have asked by then.
+    await ctx.route('**/identify', async route => { await new Promise(resolve => setTimeout(resolve, 500)); await route.continue(); });
+    const open = async () => {
+      const page = await ctx.newPage();
+      await page.goto('https://localhost:' + port + '/');
+      await page.waitForFunction(() => window.__fp, null, { timeout: 30000 });
+      return store.getEvent(await page.evaluate(() => window.__fp.requestId));
+    };
+    const events = [...await Promise.all([open(), open()]), await open()];
+    assert.deepEqual(events.map(event => event.method).sort(), ['new', 'stored', 'stored']);
+    assert.deepEqual(events.map(event => event.verified), [true, true, true]);
+    assert.equal(new Set(events.map(event => event.visitorId)).size, 1);
+  } finally { await ctx.close(); await app.close(); store.close(); }
+});
+
 test('get() gives up when the server does not answer', async () => {
   const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
   // The agent's 10 s pass in 0.2 s.

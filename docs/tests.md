@@ -11,7 +11,7 @@ found by its device ID, a second app signed with the same key found by the Andro
 apart, two units of one model with every signal equal kept apart, and unusable IDs (empty, too short, an all-zero UUID)
 ignored.
 `test/e2e.test.js` drives real Microsoft Edge through `playwright-core` over HTTPS: same profile, cookie cleared (restored from
-localStorage), cookie and localStorage cleared (restored from IndexedDB), fresh context with a different timezone, locale and
+localStorage), cookie and localStorage cleared (restored from IndexedDB), two tabs opened together at a first visit (both verified), fresh context with a different timezone, locale and
 window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new visitor, anti-detect browser), a stealth-plugin
 override behind a patched `toString` (anti-detect browser), Edge without a GPU (virtual machine), an InPrivate window (incognito with a
 frame on 127.0.0.1, same visitor), a non-automated browser (not flagged as a bot) and phones (mobile emulation) that differ

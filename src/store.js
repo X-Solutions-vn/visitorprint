@@ -56,11 +56,14 @@ const INDEXES = 'CREATE INDEX IF NOT EXISTS events_by_visitor ON events (visitor
   'CREATE INDEX IF NOT EXISTS events_by_ip_heavy ON events (ip, heavy_key, ts, visitor_id) WHERE heavy_key IS NOT NULL;' +
   'CREATE INDEX IF NOT EXISTS events_by_prefix ON events (ip_prefix, ts, visitor_id, heavy_key) WHERE ip_prefix IS NOT NULL;' +
   'CREATE INDEX IF NOT EXISTS events_by_prefix_heavy ON events (ip_prefix, heavy_key, ts, visitor_id) WHERE heavy_key IS NOT NULL;' +
-  'CREATE INDEX IF NOT EXISTS events_by_heavy ON events (heavy_key, ts, asn, ja4, visitor_id) WHERE heavy_key IS NOT NULL;' +
-  'CREATE INDEX IF NOT EXISTS events_by_wide ON events (wide_key, ts, asn, ja4, visitor_id, heavy_key) WHERE wide_key IS NOT NULL;' +
+  'CREATE INDEX IF NOT EXISTS events_by_heavy_asn ON events (heavy_key, asn, ts, visitor_id, ja4) WHERE heavy_key IS NOT NULL AND asn IS NOT NULL;' +
+  'CREATE INDEX IF NOT EXISTS events_by_heavy_ja4 ON events (heavy_key, ja4, ts, visitor_id, asn) WHERE heavy_key IS NOT NULL AND ja4 IS NOT NULL;' +
+  'CREATE INDEX IF NOT EXISTS events_by_wide_asn ON events (wide_key, asn, ts, visitor_id, ja4, heavy_key) WHERE wide_key IS NOT NULL AND asn IS NOT NULL;' +
+  'CREATE INDEX IF NOT EXISTS events_by_wide_ja4 ON events (wide_key, ja4, ts, visitor_id, asn, heavy_key) WHERE wide_key IS NOT NULL AND ja4 IS NOT NULL;' +
   'CREATE INDEX IF NOT EXISTS events_ts ON events (ts);' +
   'CREATE INDEX IF NOT EXISTS events_webhook_due ON events (webhook_due) WHERE webhook_due IS NOT NULL;' +
-  ['visitor_id', 'ip_prefix', 'ja4', 'asn', 'wide_key', 'ip', 'linked_id'].map(column => `DROP INDEX IF EXISTS events_${column}_ts;`).join('');
+  ['visitor_id', 'ip_prefix', 'ja4', 'asn', 'wide_key', 'ip', 'linked_id'].map(column => `DROP INDEX IF EXISTS events_${column}_ts;`).join('') +
+  'DROP INDEX IF EXISTS events_by_heavy; DROP INDEX IF EXISTS events_by_wide;';
 
 // Scan indexed keys, bounded to newest events; JavaScript ranks rows before fetching signals.
 // On a /24 with 100,000 events the window query and join took 4.0 ms, the scans ranked here 0.6 ms.
@@ -71,13 +74,13 @@ const candidateQuery = ({ ip = null, ipPrefix = null, ja4 = null, asn = null, li
   const keys = { ip: ip != null, ipPrefix: ip == null && ipPrefix != null, asn: asn != null, ja4: ja4 != null, heavyKey: heavyKey != null, wideKey: wideKey != null };
   if (network == null && asn == null && ja4 == null && linkedId == null) return null;
   const scans = [];
-  const scan = (extra, scanLimit = CANDIDATE_SCAN) => {
+  const scan = (extra, scanLimit = CANDIDATE_SCAN, only = null) => {
     const args = [];
     const bind = value => '$' + args.push(value);
     const conditions = [];
     if (keys.ip || keys.ipPrefix) conditions.push(`${networkColumn} = ${bind(column(network))}`);
-    if (keys.asn) conditions.push(`asn = ${bind(asn)}`);
-    if (keys.ja4) conditions.push(`ja4 = ${bind(ja4Stable(ja4))}`);
+    if (keys.asn && only !== 'ja4') conditions.push(`asn = ${bind(asn)}`);
+    if (keys.ja4 && only !== 'asn') conditions.push(`ja4 = ${bind(ja4Stable(ja4))}`);
     if (linkedId != null) conditions.push(`linked_id = ${bind(column(linkedId))}`);
     const tiers = [];
     if (keys.heavyKey) tiers.push(`COALESCE(CAST(heavy_key = ${bind(column(heavyKey))} AS INTEGER), 0) * 8`);
@@ -88,8 +91,12 @@ const candidateQuery = ({ ip = null, ipPrefix = null, ja4 = null, asn = null, li
     const text = `SELECT visitor_id, id, ts, ${tiers.length ? tiers.join(' + ') : '0'} tier FROM events WHERE ${extraCondition}ts >= ${bind(since)} AND (${conditions.join(' OR ')}) ORDER BY ts DESC, id DESC LIMIT ${scanLimit}`;
     scans.push({ text, args });
   };
-  if (keys.heavyKey) scan('heavy_key', alike || CANDIDATE_SCAN);
-  if (!alike) scan(keys.wideKey ? 'wide_key' : null);
+  // Without an address the ASN and the JA4 are read apart, each through its own index: read together, a rare ASN went through every event of a common machine model.
+  const parts = network == null && linkedId == null && keys.wideKey ? ['asn', 'ja4'].filter(key => keys[key]) : [null];
+  for (const only of parts) {
+    if (keys.heavyKey) scan('heavy_key', alike || CANDIDATE_SCAN, only);
+    if (!alike) scan(keys.wideKey ? 'wide_key' : null, CANDIDATE_SCAN, only);
+  }
   return { scans, perVisitor, limit };
 };
 const rankCandidates = (rows, perVisitor, limit) => {
@@ -116,6 +123,7 @@ const SQL = {
   visits: 'SELECT data FROM events WHERE visitor_id = $1 ORDER BY ts DESC, id DESC LIMIT $2',
   update: 'UPDATE events SET linked_id = $2, data = $3 WHERE request_id = $1',
   deleteEventsForVisitor: 'DELETE FROM events WHERE visitor_id = $1',
+  trimVisitor: `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE visitor_id = $1 LIMIT ${PURGE_BATCH})`,
   deleteDevicesForVisitor: 'DELETE FROM devices WHERE visitor_id = $1',
   deleteVisitor: 'DELETE FROM visitors WHERE visitor_id = $1',
   deleteBefore: `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE ts < $1 ORDER BY ts LIMIT ${PURGE_BATCH})`,
@@ -376,6 +384,9 @@ export function openStore(file) {
       if (event) write(() => q.update.run(requestId, column(event.linkedId), JSON.stringify(event)));
       return event;
     },
+    // Deletes some of a visitor's events; 0 when none are left. Called before deleteVisitor, so that a visitor with many events does not hold up SQLite.
+    // The visitor's row goes last, so a deletion cut short can be repeated.
+    trimVisitor(visitorId) { flush(); const count = Number(q.trimVisitor.run(visitorId).changes); if (count) signalCache.clear(); return count; },
     deleteVisitor(visitorId) { const count = atomic(() => { q.deleteEventsForVisitor.run(visitorId); q.deleteDevicesForVisitor.run(visitorId); return Number(q.deleteVisitor.run(visitorId).changes); }); signalCache.clear(); repeat.forget(visitorId); wipe(); return count; },
     // Batches keep a large first purge from holding up SQLite or hitting Postgres query_timeout.
     deleteBefore(ts, seenBefore = 0) { flush(); repeat.purge(ts); const count = Number(q.deleteBefore.run(ts).changes); if (count) signalCache.clear(); if (count < PURGE_BATCH) { q.deleteOldVisitors.run(seenBefore); q.deleteOldDevices.run(seenBefore); wipe(); } return count; },
@@ -417,7 +428,12 @@ export async function openPgStore(url) {
       async candidates(o) {
         const query = candidateQuery(o);
         if (!query) return [];
-        const scans = query.scans.map((scan, i) => `(${scan.text.replace(/\$(\d+)/g, (_, n) => '$' + (Number(n) + (i ? query.scans[0].args.length : 0)))})`).join(' UNION ALL ');
+        let before = 0;
+        const scans = query.scans.map(scan => {
+          const text = `(${scan.text.replace(/\$(\d+)/g, (_, n) => '$' + (Number(n) + before))})`;
+          before += scan.args.length;
+          return text;
+        }).join(' UNION ALL ');
         const rows = await q(scans, query.scans.flatMap(scan => scan.args));
         const ranked = rankCandidates(rows.map(row => [row.visitor_id, Number(row.id), Number(row.ts), Number(row.tier)]), query.perVisitor, query.limit);
         const events = new Map();

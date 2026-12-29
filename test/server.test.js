@@ -222,7 +222,12 @@ test('Server API: update an event, search events, delete a visitor', async t => 
     assert.deepEqual(await api('/events/search?' + query), { status: 400, json: { error: 'invalid_request', message } }, query);
 
   // DELETE /visitors/:id: the browser's token no longer finds it, so it gets a new visitorId.
+  for (let i = 0; i < 120; i++) store.saveEvent({ ...store.getEvent(a.requestId), requestId: 'busy-' + i });
+  const { deleteVisitor } = store;
+  let left;
+  store.deleteVisitor = visitorId => { left = store.visits(visitorId).length; return deleteVisitor(visitorId); };
   assert.deepEqual(await api('/visitors/' + a.visitorId, 'DELETE'), { status: 200, json: {} });
+  assert.equal(left, 0, 'its events went in batches before');
   assert.deepEqual(await api('/visitors/' + a.visitorId, 'DELETE'), { status: 404, json: { error: 'not_found' } });
   assert.deepEqual((await api('/visitors/' + a.visitorId)).json.visits, []);
   assert.equal((await api('/events/' + a.requestId)).status, 404);

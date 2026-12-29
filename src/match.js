@@ -101,7 +101,8 @@ export const otherHardware = (a, b) => ['platform', 'deviceMemory'].some(key => 
   (differs(a, b, 'gpu') && !differs(a, b, 'gpuKind'));
 const GPU_SIGNALS = ['webGlBasics', 'webGlExtensions', 'canvas'];
 // One such change is a returning machine (a monitor, a trip, new fonts); several at once from another address, or all three on the same one, are another machine of the model.
-const CHANGES = [['fonts', 'fontPreferences', 'moreFonts'], ['screenResolution'], ['timezone', 'languages']];
+// fontPreferences (text widths) only lowers the score: browser zoom changes it together with the screen resolution, and counted as fonts that made two changes.
+const CHANGES = [['fonts', 'moreFonts'], ['screenResolution'], ['timezone', 'languages']];
 export function similarity(a, b, gates = [], sameAddress = null) {
   if ([...GATES, ...gates].some(key => differs(a, b, key))) return 0;
   const memory = a.deviceMemory !== undefined && b.deviceMemory !== undefined;

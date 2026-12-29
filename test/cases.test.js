@@ -84,6 +84,7 @@ const RETURNS = {
   'monitor and another time zone': [{}, { ...monitor, ...trip }],
   'monitor and fonts for five visits, then neither': [{}, ...Array(5).fill({ ...monitor, ...office, token: true }), trip],
   'zoom': [{}, { fontPreferences: 1, screenResolution: 1 }],
+  'zoom at another address of the /24': [{}, { fontPreferences: 1, screenResolution: 1, ip: NEIGHBOUR }],
   'font size': [{}, { fontPreferences: 1 }],
   'dark mode, contrast, reduced motion': [{}, { contrast: 1, forcedColors: true, reducedMotion: true }],
   'another language': [{}, japanese],
@@ -140,6 +141,7 @@ const STRANGERS = {
   'Windows 10 PC after a Windows 11 PC': [os('15.0.0'), os('10.0.0')],
   'model, other fonts and screen, neighbour': [{}, { ...office, ...monitor, ip: NEIGHBOUR }],
   'model, other fonts and time zone, neighbour': [{}, { ...office, ...trip, ip: NEIGHBOUR }],
+  'model, other zoom and fonts, neighbour': [{}, { fontPreferences: 1, screenResolution: 1, ...office, ip: NEIGHBOUR }],
   'model, other language and screen, neighbour': [{}, { ...japanese, ...monitor, ip: NEIGHBOUR }],
   'model, other fonts and screen, neighbour with IPv4 written as IPv6': [{ ip: '::ffff:' + HOME }, { ...office, ...monitor, ip: '::ffff:' + NEIGHBOUR }],
   'model, other fonts, after 40 days': [{}, { ...office, gap: 40, ip: NEIGHBOUR }],
@@ -188,6 +190,7 @@ const SPLIT = {
 // Known limits: two machines that send the same signals from where the first one would be expected.
 const MERGED = {
   'PC of the same model with the same software, neighbour': [{}, { ip: NEIGHBOUR }],
+  'PC of the same model with the same software at another zoom, neighbour': [{}, { fontPreferences: 1, screenResolution: 1, ip: NEIGHBOUR }],
   'PC of the same model with the same software, another network': [{}, { ip: AWAY }],
   'PC of the same model with another monitor, another network': [{}, { ...monitor, ip: AWAY }],
   'PC of the same model with other fonts of the 50 that FingerprintJS checks, another network': [{}, { fonts: ['x'], ip: AWAY }],

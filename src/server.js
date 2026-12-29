@@ -323,6 +323,7 @@ export function createServer({ store, tokenSecret, apiKey, sealKey = null, webho
           json(200, {});
         } else if (route === 'DELETE visitors') {
           // Events, devices and the visitor go; its stored tokens then name no visitor.
+          while (await store.trimVisitor?.(id) > 0) await yieldTurn();
           if (await store.deleteVisitor(id) > 0) json(200, {}); else json(404, { error: 'not_found' });
         } else if (route === 'GET visitors') {
           const rawLimit = params.get('limit');

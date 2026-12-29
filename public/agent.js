@@ -191,8 +191,21 @@ function watchInput() {
   return input;
 }
 
+// Runs fn while no other tab does. Two tabs opened together at a first visit would both ask without a token, and the second would be known by
+// similarity only (verified: false), then and later. Waits 3 s at most; without Web Locks (plain HTTP, storage blocked) not at all.
+async function alone(fn) {
+  let release;
+  const done = new Promise(resolve => { release = resolve; });
+  await settle(new Promise(start => {
+    if (navigator.locks) navigator.locks.request('visitorprint', () => { start(); return done; }).catch(start);
+    else start();
+  }), 3000);
+  try { return await fn(); } finally { release(); }
+}
+
 function lsGet() { try { return localStorage.getItem(KEY); } catch { return null; } }
 function lsSet(value) { try { localStorage.setItem(KEY, value); } catch {} }
+async function tokens() { return [lsGet(), await idb('readonly', s => s.get(KEY))].filter(t => typeof t === 'string'); }
 
 // endpoint: where the server is mounted ('' = this origin, '/fp' behind a proxy path); Fingerprint's other options (apiKey,
 // region, ...) are ignored. frame: URL of public/frame.html on another site (another registrable domain, HTTPS) to detect
@@ -209,12 +222,11 @@ export async function load({ endpoint = '', frame = null } = {}) {
   const [fp, botd] = await Promise.all([FP.load({ monitoring: false }), BotD.load({ monitoring: false })]);
   return {
     async get({ linkedId, tag } = {}) {
-      const [{ components }, idbToken, isIncognito] = await Promise.all([fp.get(), idb('readonly', s => s.get(KEY)), privacy]);
+      const [{ components }, stored, isIncognito] = await Promise.all([fp.get(), tokens(), privacy]);
       const phone = phoneScreen();
       if (phone) components.phoneScreen = { value: phone };
       fonts ??= moreFonts() ?? null;
       if (fonts) components.moreFonts = { value: fonts };
-      const stored = [lsGet(), idbToken].filter(t => typeof t === 'string');
       const checks = { devtoolsMs: devtoolsMs(), canvasNoise: canvasNoise(), overridden: overridden(), input };
       // Send only hashes for large values the server never reads; keep FingerprintJS's reused components untouched.
       let requestComponents = components;
@@ -231,17 +243,20 @@ export async function load({ endpoint = '', frame = null } = {}) {
           }
         } catch { requestComponents = components; }
       }
-      const res = await fetch(endpoint + '/identify', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        signal: AbortSignal.timeout?.(10000), // older browsers have no timeout() and wait
-        body: JSON.stringify({ components: requestComponents, botd: botd.getComponents() ?? null, stored, incognito: isIncognito, url: location.href, linkedId, tag, checks }),
-      });
-      if (!res.ok) throw new Error('identify failed: HTTP ' + res.status);
-      const { token, ...result } = await res.json();
-      lsSet(token);
-      await idb('readwrite', s => s.put(token, KEY));
-      return result; // { requestId, visitorId, visitorFound, confidence, sealedResult? }
+      const identify = async stored => {
+        const res = await fetch(endpoint + '/identify', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          signal: AbortSignal.timeout?.(10000), // older browsers have no timeout() and wait
+          body: JSON.stringify({ components: requestComponents, botd: botd.getComponents() ?? null, stored, incognito: isIncognito, url: location.href, linkedId, tag, checks }),
+        });
+        if (!res.ok) throw new Error('identify failed: HTTP ' + res.status);
+        const { token, ...result } = await res.json();
+        lsSet(token);
+        await idb('readwrite', s => s.put(token, KEY));
+        return result; // { requestId, visitorId, visitorFound, confidence, sealedResult? }
+      };
+      return stored.length ? identify(stored) : alone(async () => identify(await tokens()));
     },
   };
 }
