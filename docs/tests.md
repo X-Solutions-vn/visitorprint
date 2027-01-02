@@ -14,7 +14,7 @@ ignored.
 localStorage), cookie and localStorage cleared (restored from IndexedDB), two tabs opened together at a first visit (both verified), fresh context with a different timezone, locale and
 window size (fuzzy match), a context with spoofed canvas/WebGL/audio/CPU (new visitor, anti-detect browser), a stealth-plugin
 override behind a patched `toString` (anti-detect browser), Edge without a GPU (virtual machine), an InPrivate window (incognito with a
-frame on 127.0.0.1, same visitor), a non-automated browser (not flagged as a bot) and phones (mobile emulation) that differ
+frame on 127.0.0.1, same visitor), an incognito answer that comes after the agent's 3 s wait (sent by the next `get()`), a non-automated browser (not flagged as a bot) and phones (mobile emulation) that differ
 only in screen width (two models, two visitor IDs), and two units of one phone model on two networks of one carrier
 (two visitor IDs; a desktop browser on those networks is matched), JA4H of the agent's request, and mouse and keyboard input
 (counted as a person's) next to events a page script dispatched (counted as `synthetic`). It is skipped when Edge is not installed. `test/proxy.e2e.test.js` puts the real fingerproxy binary in front
@@ -29,7 +29,7 @@ the SYN of a real connection (passes in WSL with the Linux build of Node 26).
 throw-away schema: the Postgres store returns the same candidates, visits, events, velocity counts and search pages as SQLite
 for 200 events and 1,280 candidate queries, four processes starting together create the table once (without the advisory lock
 45 of 60 such starts failed), three opening a table from an older version add its new columns once, two
-servers on one database recognise each other's visitor, a visit under way while its visitor is deleted does not bring it back, and simultaneous first visits handled by two processes get one
+servers on one database recognise each other's visitor, a visit under way while its visitor is deleted does not bring it back, the events of a visitor are deleted 500 at a time past those another statement holds, and simultaneous first visits handled by two processes get one
 visitorId. Measured with two real server processes on one database, 40 pairs of simultaneous first visits from one /24, one
 to each process: 40 pairs got two visitorIds before the per-prefix lock, none with it. Visits with the token of a known visitor do not take the lock.
 `test/live.test.js` checks the replay of stored visits. `test/bench.test.js` checks the benchmark's dump parser and replay on made-up rows. The benchmark itself needs the data:

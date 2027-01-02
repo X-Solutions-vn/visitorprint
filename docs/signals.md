@@ -62,6 +62,8 @@ Part of the [visitorprint documentation](../README.md).
   no answer within 3 s of `load()` = `null` (`get()` waits for the rest of those 3 s at most). A frame from another site needs
   a new renderer process: with eight Edge windows opening at once it answered up to 2 s after the page started, and the
   earlier one-second wait gave `null` in 2 of 24 such runs; 3 s gave none in 72 (32 of them with every CPU core busy).
+  Those 3 s cover the file-system call in every browser: in Firefox on a 16-thread CPU with 96 busy processes it took 4.5 s
+  in 1 of 22 runs. An answer that comes after them is not lost: the requests built from then on send it.
   A user who blocks third-party cookies in a normal window also gets `true`. Without `frame`, Chromium browsers get `null`.
   Measured on Edge 159 InPrivate (end-to-end test) and Chromium 147 incognito, and over the Internet: the server behind one
   Cloudflare quick tunnel (`*.trycloudflare.com`) with `frame.html` from a second one, Edge normal `false`, InPrivate `true`,

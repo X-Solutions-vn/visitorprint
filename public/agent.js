@@ -214,7 +214,9 @@ export async function load({ endpoint = '', frame = null } = {}) {
   endpoint = endpoint.replace(/\/+$/, ''); // '/' + '/identify' would name another host
   // Started first and given 3 s from here: a frame from another site needs a new renderer process, which took up to 2 s on a
   // busy desktop (measured). get() right after load() waits for the rest of those 3 s at most, a later get() not at all.
-  const privacy = settle(incognito(frame).catch(() => null), 3000);
+  // An answer that comes after those 3 s is kept: every request built from then on sends it.
+  let isIncognito = null;
+  const privacy = settle(incognito(frame).catch(() => null).then(answer => { isIncognito = answer; }), 3000);
   const input = watchInput();
   let fonts;
   // From the server, as Fingerprint's npm agent downloads its code: bundlers leave these imports alone.
@@ -222,7 +224,7 @@ export async function load({ endpoint = '', frame = null } = {}) {
   const [fp, botd] = await Promise.all([FP.load({ monitoring: false }), BotD.load({ monitoring: false })]);
   return {
     async get({ linkedId, tag } = {}) {
-      const [{ components }, stored, isIncognito] = await Promise.all([fp.get(), tokens(), privacy]);
+      const [{ components }, stored] = await Promise.all([fp.get(), tokens(), privacy]);
       const phone = phoneScreen();
       if (phone) components.phoneScreen = { value: phone };
       fonts ??= moreFonts() ?? null;

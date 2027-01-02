@@ -204,6 +204,27 @@ test('Postgres store', { skip: !url && 'TEST_DATABASE_URL not set' }, async t =>
     }
   });
 
+  await t.test('trimVisitor deletes the events of a visitor 500 at a time, skips those another statement holds and leaves them to deleteVisitor', async () => {
+    const store = await open();
+    await Promise.all(Array.from({ length: 1520 }, (_, i) => store.saveEvent({ requestId: 'busy-' + i, visitorId: 'busy', timestamp: 1_700_000_300_000 + i, signals: {} })));
+    await store.saveEvent({ requestId: 'busy-other', visitorId: 'busy-other', timestamp: 1, signals: {} });
+    const holder = new pg.Client({ connectionString: scoped });
+    await holder.connect();
+    try {
+      // As the statement of a second deletion under way would: 500 of the events are locked. A call that waited for them would end by the store's query_timeout.
+      await holder.query('BEGIN');
+      assert.equal((await holder.query('SELECT id FROM events WHERE visitor_id = $1 ORDER BY id LIMIT 500 FOR UPDATE', ['busy'])).rowCount, 500);
+      const counts = [];
+      for (let i = 0; i < 4; i++) counts.push(await store.trimVisitor('busy'));
+      assert.deepEqual(counts, [500, 500, 20, 0]);
+      assert.notEqual(await store.visitor('busy'), null);
+    } finally { await holder.query('ROLLBACK'); await holder.end(); }
+    assert.equal((await store.visits('busy', { limit: 1000 })).length, 500);
+    assert.equal(await store.deleteVisitor('busy'), 1);
+    assert.deepEqual([await store.visitor('busy'), await store.visits('busy')], [null, []]);
+    assert.equal((await store.visits('busy-other')).length, 1);
+  });
+
   await t.test('two servers on one database identify the same browser', async () => {
     const a = createServer({ store: await open(), tokenSecret: 's', apiKey: 'k' });
     const b = createServer({ store: await open(), tokenSecret: 's', apiKey: 'k' });

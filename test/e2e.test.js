@@ -272,6 +272,26 @@ test('InPrivate window is reported as incognito when a frame from another site i
   } finally { await inprivate.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('an incognito answer that comes after the 3 s wait is sent by the next get()', async () => {
+  const ctx = await browser.newContext({ ignoreHTTPSErrors: true });
+  // The probe answers when the test says so. Without userAgentData its answer is the verdict, as in Firefox and Safari.
+  await ctx.addInitScript(() => {
+    delete Navigator.prototype.userAgentData;
+    const getDirectory = StorageManager.prototype.getDirectory;
+    const held = new Promise(resolve => { window.answer = resolve; });
+    StorageManager.prototype.getDirectory = function () { return window.probe = held.then(() => getDirectory.call(this)); };
+  });
+  await ctx.route(base + '/late.html', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><script type="module">import { load } from "/agent.js"; window.agent = await load();</script>' }));
+  const p = await ctx.newPage();
+  await p.goto(base + '/late.html');
+  await p.waitForFunction(() => window.agent, null, { timeout: 30000 });
+  const sent = async () => store.getEvent((await p.evaluate(() => window.agent.get())).requestId).incognito;
+  assert.equal(await sent(), null, 'no answer yet: get() waited until 3 s after load() and no longer');
+  await p.evaluate(() => { window.answer(); return window.probe.then(() => {}); });
+  assert.equal(await sent(), false);
+  await ctx.close();
+});
+
 test('input counts: real mouse and keyboard input, and events a page script dispatched', async () => {
   const ctx = await human.newContext({ ignoreHTTPSErrors: true });
   // A page on the server's origin that waits for the visitor before calling get().
